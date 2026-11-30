@@ -1,5 +1,5 @@
 [package]
-version = "18.1.0"
+version = "18.1.1"
 name = "orbital-shell-android"
 edition = "2021"
 license = "BUSL-1.1"
