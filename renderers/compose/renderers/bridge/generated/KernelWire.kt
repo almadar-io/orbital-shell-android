@@ -144,7 +144,7 @@ data class KernelEventRequest(
     val crumb: String? = null,
     val residence: KernelLegResidence? = null,
     val framesSince: Long? = null,
-    val framesProtocol: Int,
+    val framesProtocol: Int? = null,
     val heldPayload: Long? = null
 )
 
