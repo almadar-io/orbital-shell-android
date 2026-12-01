@@ -10,6 +10,7 @@ import androidx.compose.ui.unit.*
 import kotlinx.serialization.json.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 
 // tier: molecules — a grouped container styled by tokens only
 
@@ -42,10 +43,40 @@ fun InputGroupRenderer(
             ) { AlmadarNode(node, onEvent, variant = "small") }
         }
     }
-    Row(modifier = modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(almadarSpaceFor("xs")), verticalAlignment = Alignment.Top) {
-        addon(root?.get("leftAddon"))
-        if (options.isNotEmpty()) SelectRenderer(inputProps, Modifier.weight(1f), onEvent)
-        else InputRenderer(inputProps, Modifier.weight(1f), onEvent)
-        addon(root?.get("rightAddon"))
+    val suggestions = props.array("suggestions").filter { it.string("value").isNotEmpty() && it.string("label").isNotEmpty() }
+    val pickEvent = props.string("suggestionEvent")
+    val onTop = props.string("suggestionsPlacement") == "top"
+    val suggestionList: @Composable () -> Unit = {
+        if (suggestions.isNotEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxWidth()
+                    .background(palette.card, MaterialTheme.shapes.small)
+                    .border(LocalAlmadarGeometry.current.borderHairline, palette.border, MaterialTheme.shapes.small)
+            ) {
+                suggestions.forEach { row ->
+                    Column(
+                        modifier = Modifier.fillMaxWidth()
+                            .clickable { if (pickEvent.isNotEmpty()) onEvent(pickEvent, eventEnvelope(props, almadarJson("value" to row.string("value"), "label" to row.string("label")))) }
+                            .padding(horizontal = almadarSpaceFor("md"), vertical = almadarSpaceFor("sm"))
+                    ) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            AlmadarText(row.string("label"), variant = "body2")
+                            if (row.string("badge").isNotEmpty()) AlmadarText(row.string("badge"), variant = "caption", color = "muted")
+                        }
+                        if (row.string("description").isNotEmpty()) AlmadarText(row.string("description"), variant = "caption", color = "muted")
+                    }
+                }
+            }
+        }
+    }
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(almadarSpaceFor("xs"))) {
+        if (onTop) suggestionList()
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(almadarSpaceFor("xs")), verticalAlignment = Alignment.Top) {
+            addon(root?.get("leftAddon"))
+            if (options.isNotEmpty()) SelectRenderer(inputProps, Modifier.weight(1f), onEvent)
+            else InputRenderer(inputProps, Modifier.weight(1f), onEvent)
+            addon(root?.get("rightAddon"))
+        }
+        if (!onTop) suggestionList()
     }
 }

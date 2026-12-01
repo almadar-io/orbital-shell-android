@@ -1,6 +1,6 @@
 [package]
+version = "18.1.1"
 name = "orbital-shell-android"
-version = "18.0.0"
 edition = "2021"
 license = "BUSL-1.1"
 repository = "https://github.com/almadar-io/orbital-shell-android"

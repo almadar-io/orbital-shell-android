@@ -2,7 +2,7 @@
 
 # orbital-shell-android
 
-**The native Android shell: generates a Gradle project (Jetpack Compose) from a compiled Orbital program.**
+**The native Android shell: generates a Gradle project from a compiled Orbital program, its UI Rasm drawn natively on the GPU (Vulkan).**
 
 [![CI](https://github.com/almadar-io/orbital-shell-android/actions/workflows/ci.yml/badge.svg)](https://github.com/almadar-io/orbital-shell-android/actions/workflows/ci.yml) [![License: BUSL-1.1](https://img.shields.io/badge/license-BUSL--1.1-blue)](LICENSE)
 
@@ -10,7 +10,7 @@
 
 <p align="center"><sub>Part of <a href="https://github.com/almadar-io/orb"><b>Orb</b></a>: a programming language of composable state machines. <a href="https://orb.almadar.io">orb.almadar.io</a></sub></p>
 
-The Android shell turns a compiled Orbital program into a Jetpack Compose app project. It carries the Android project template and the generated Compose renderer pack, and bundles the Almadar kernel and canvas as a native library.
+The Android shell turns a compiled Orbital program into an Android app project whose UI is Rasm, drawn natively on the GPU through `orbital-canvas` (`orb compile --shell android --renderer native-gpu`). The Jetpack Compose renderer pack below (still the default renderer) has limited support and may be retired. It carries the Android project template and the generated Compose renderer pack, and bundles the Almadar kernel and canvas as a native library.
 
 ## Where this fits
 
