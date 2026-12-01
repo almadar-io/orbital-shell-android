@@ -180,7 +180,8 @@ data class KernelFrameDelta(
     val to: Long,
     val ops: List<JsonElement>,
     val identity: KernelFrameIdentity? = null,
-    val theme: KernelFrameTheme? = null
+    val theme: KernelFrameTheme? = null,
+    val locale: KernelFrameLocale? = null
 )
 
 @Serializable(with = KernelFrameDispatchSerializer::class)
@@ -212,6 +213,11 @@ data class KernelFrameEpoch(
 @Serializable
 data class KernelFrameIdentity(
     val user: JsonElement? = null
+)
+
+@Serializable
+data class KernelFrameLocale(
+    val code: String? = null
 )
 
 @Serializable
