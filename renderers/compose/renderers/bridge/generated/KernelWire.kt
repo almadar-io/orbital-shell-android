@@ -111,8 +111,7 @@ data class KernelDispatchWire(
     val snapshot: KernelTraitSnapshot? = null,
     val alreadyDelivered: List<KernelTupleStringString>,
     val awaiting: List<KernelAwaitingTrait>,
-    val statefulLeg: KernelStatefulLegWire? = null,
-    val foldSeeded: List<String>
+    val statefulLeg: KernelStatefulLegWire? = null
 )
 
 @Serializable
@@ -145,6 +144,7 @@ data class KernelEventRequest(
     val crumb: String? = null,
     val residence: KernelLegResidence? = null,
     val framesSince: Long? = null,
+    val framesProtocol: Int,
     val heldPayload: Long? = null
 )
 
@@ -175,6 +175,7 @@ data class KernelFiredTick(
 @Serializable
 data class KernelFrameDelta(
     val session: String? = null,
+    val epoch: KernelFrameEpoch? = null,
     val from: Long,
     val to: Long,
     val ops: List<JsonElement>,
@@ -201,6 +202,12 @@ object KernelFrameDispatchSerializer : KSerializer<KernelFrameDispatch> {
         throw SerializationException("KernelFrameDispatch is read from the kernel, never written")
     }
 }
+
+@Serializable
+data class KernelFrameEpoch(
+    val boot: Long,
+    val life: Long
+)
 
 @Serializable
 data class KernelFrameIdentity(
