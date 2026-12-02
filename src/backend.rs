@@ -2160,7 +2160,7 @@ mod tests {
         ));
         assert!(vm.contains("delay(motion.busyDelayMs.toLong())"));
         assert!(vm.contains(
-            "val awaitToken = beginAwaiting(result.awaiting.flatMap { AwaitRenders.matching(it) }, result.serverLegs.size)"
+            "val awaitToken = beginAwaiting(plan.awaiting.flatMap { AwaitRenders.matching(it) }, plan.legs.size)"
         ));
         assert_eq!(
             vm.matches("endAwaitingLeg(awaitToken)").count(),
@@ -2924,12 +2924,12 @@ mod tests {
 
     /// A dispatch that produces no server leg (a plain local `set`, or a
     /// cascade with no server-only effect) must never call `postServerLeg` —
-    /// `sendEvent` only posts the legs `result.serverLegs` carries.
+    /// `sendEvent` only posts the legs the kernel plans (`plan.legs`).
     #[test]
     fn view_model_posts_server_leg_only_when_present() {
         let module = OirModule::new("TestApp", "1.0.0");
         let content = generate_view_model_file(&module).content;
-        assert!(content.contains("for (routed in result.serverLegs) {"));
+        assert!(content.contains("for (planned in plan.legs) {"));
     }
 
     /// `hybridClientOnly` (a `local` seed) posts only the leg the kernel produced
@@ -2946,8 +2946,8 @@ mod tests {
             .find("KernelDispatchMode.runtimeOptimistic ->")
             .expect("missing runtimeOptimistic arm");
         let arm = &content[start..start + end];
-        assert!(arm.contains("for (routed in result.serverLegs) {"));
-        assert!(arm.contains("postServerLegAndFold(trait, routed.orbital, routed.leg, result.alreadyDelivered, result.snapshot, result.seed.event)"));
+        assert!(arm.contains("for (planned in plan.legs) {"));
+        assert!(arm.contains("postServerLegAndFold(trait, planned, result.snapshot, result.seed.event)"));
         assert!(arm.contains("posting cascade server leg for local seed"));
     }
 
@@ -3058,12 +3058,12 @@ mod tests {
         let module = OirModule::new("TestApp", "1.0.0");
         let vm = generate_view_model_file(&module).content;
         assert_eq!(
-            vm.matches("postServerLegAndFold(trait, routed.orbital, routed.leg,")
+            vm.matches("postServerLegAndFold(trait, planned,")
                 .count(),
             3,
             "the local-seed, optimistic and persisted legs all post to the wire orbital"
         );
-        assert!(vm.contains("api.postServerLeg(orbital, leg)"));
+        assert!(vm.contains("postReseeding(k, orbital, leg)"));
         // Control: no baked orbital constant survives.
         assert!(!vm.contains("ORBITAL_NAME"));
         let bridge = include_str!("../renderers/compose/renderers/bridge/OrbitalKernelBridge.kt");
