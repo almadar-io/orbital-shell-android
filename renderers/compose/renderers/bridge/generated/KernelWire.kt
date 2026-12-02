@@ -179,7 +179,8 @@ data class KernelFrameDelta(
     val to: Long,
     val ops: List<JsonElement>,
     val identity: KernelFrameIdentity? = null,
-    val theme: KernelFrameTheme? = null
+    val theme: KernelFrameTheme? = null,
+    val locale: KernelFrameLocale? = null
 )
 
 @Serializable(with = KernelFrameDispatchSerializer::class)
@@ -205,6 +206,11 @@ object KernelFrameDispatchSerializer : KSerializer<KernelFrameDispatch> {
 @Serializable
 data class KernelFrameIdentity(
     val user: JsonElement? = null
+)
+
+@Serializable
+data class KernelFrameLocale(
+    val code: String? = null
 )
 
 @Serializable
@@ -427,5 +433,6 @@ enum class KernelTransitionRejectionCode {
     @SerialName("locale-not-declared") localeNotDeclared,
     @SerialName("client-circuit-state-refused") clientCircuitStateRefused,
     @SerialName("repaint-failed") repaintFailed,
-    @SerialName("cascade-capped") cascadeCapped
+    @SerialName("cascade-capped") cascadeCapped,
+    @SerialName("not-client-sendable") notClientSendable
 }
