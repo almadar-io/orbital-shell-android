@@ -16,6 +16,7 @@
         <meta-data android:name="OrbitalFirebaseApiKey" android:value="${orbitalFirebaseApiKey}" />
         <meta-data android:name="OrbitalFirebaseProjectId" android:value="${orbitalFirebaseProjectId}" />
         <meta-data android:name="OrbitalAuthEmulatorHost" android:value="${orbitalAuthEmulatorHost}" />
+        <meta-data android:name="OrbitalAppOrigin" android:value="${orbitalAppOrigin}" />
         <activity
             android:name="generated.GeneratedActivity"
             android:exported="true"

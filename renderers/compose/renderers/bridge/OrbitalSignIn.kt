@@ -124,6 +124,12 @@ fun orbitalAuthConfig(context: Context, emulatorOverride: String?): OrbitalAuthC
     )
 }
 
+/** The build-declared app origin (`OrbitalAppOrigin` manifest meta-data) whose `/__/auth.json` names the provider; `null` when blank. */
+fun orbitalAppOrigin(context: Context): String? {
+    val meta = context.packageManager.getApplicationInfo(context.packageName, PackageManager.GET_META_DATA).metaData ?: return null
+    return meta.getString("OrbitalAppOrigin")?.takeIf { it.isNotEmpty() }
+}
+
 /**
  * The host's sign-in route (`HOST_SIGN_IN_ROUTE`, `/login`): the native twin of the web template's
  * `Login` and dev `PersonaSwitcher`. The provider call and the session live in [OrbitalAuth]; this
@@ -134,6 +140,7 @@ fun OrbitalSignInScreen(viewModel: OrbitalViewModel) {
     val theme = LocalAlmadarTheme.current.color
     val auth = viewModel.auth
     val session by auth.session.collectAsState()
+    val declaredIssuer by auth.issuerConfig.collectAsState()
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var failure by remember { mutableStateOf<String?>(null) }
@@ -162,7 +169,7 @@ fun OrbitalSignInScreen(viewModel: OrbitalViewModel) {
         Text("Sign in", color = theme.foreground, modifier = Modifier.testTag(SignInIds.TITLE))
         val current = session
         when {
-            !auth.isConfigured ->
+            declaredIssuer == null && !auth.isConfigured ->
                 Text("Sign-in is not configured for this build.", color = theme.mutedForeground, modifier = Modifier.testTag(SignInIds.STATUS))
             current != null -> {
                 Text("Signed in as ${current.uid}", color = theme.foreground, modifier = Modifier.testTag(SignInIds.STATUS))

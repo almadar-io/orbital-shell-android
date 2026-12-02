@@ -2,6 +2,7 @@ package generated.patterns.core
 
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -86,9 +87,11 @@ interface AuthSessionStore {
 }
 
 /**
- * Native sign-in against the provider's REST API (Firebase Identity Toolkit and Secure Token), the
- * platform twin of `@almadar/auth/browser`. It performs the provider call, holds the session and
- * reports each change; it never routes, hides or gates anything from auth state.
+ * Native sign-in against the provider's REST API (Firebase Identity Toolkit and Secure Token, or our
+ * issuer), the platform twin of `@almadar/shell-browser/auth`. It performs the provider call, holds the
+ * session and reports each change; it never routes, hides or gates anything from auth state.
+ * With a build-declared [appOrigin] the provider is what `<appOrigin>/__/auth.json` declares, and every
+ * provider call waits for that answer; a failed read refuses sign-in rather than falling back.
  */
 class OrbitalAuth(
     private val config: OrbitalAuthConfig?,
@@ -97,7 +100,8 @@ class OrbitalAuth(
     private val scope: CoroutineScope,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val sleepMs: suspend (Long) -> Unit = { delay(it) },
-    private val issuer: OrbitalIssuerConfig? = null,
+    issuer: OrbitalIssuerConfig? = null,
+    appOrigin: String? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val lock = Any()
@@ -108,7 +112,34 @@ class OrbitalAuth(
     /** Fired after every change of the session: sign-in, refresh, restore, sign-out (`null`). */
     @Volatile var onChange: ((OrbitalAuthSession?) -> Unit)? = null
 
-    val isConfigured: Boolean get() = config != null || issuer != null
+    private val _issuer = MutableStateFlow(issuer)
+    /** The issuer this host signs in on: the constructor's, or the one `/__/auth.json` declared; `null` is Firebase. */
+    val issuerConfig: StateFlow<OrbitalIssuerConfig?> = _issuer.asStateFlow()
+    private val declaration = CompletableDeferred<Unit>()
+    @Volatile private var declarationFailure: OrbitalAuthException? = null
+
+    init {
+        if (appOrigin.isNullOrEmpty() || issuer != null) declaration.complete(Unit)
+        else scope.launch {
+            try {
+                val declared = OrbitalAuthDeclaration.read(appOrigin, transport)
+                if (declared is OrbitalAuthDeclaration.Issuer) _issuer.value = declared.config
+            } catch (e: OrbitalAuthException) {
+                declarationFailure = e
+            } catch (e: java.io.IOException) {
+                declarationFailure = OrbitalAuthException.Provider("auth/network-request-failed: /__/auth.json could not be read", "auth/network-request-failed")
+            }
+            declaration.complete(Unit)
+        }
+    }
+
+    val isConfigured: Boolean get() = config != null || _issuer.value != null
+
+    private suspend fun declaredIssuer(): OrbitalIssuerConfig? {
+        declaration.await()
+        declarationFailure?.let { throw it }
+        return _issuer.value
+    }
 
     fun loadStoredSession() {
         val stored = store.read()?.let { runCatching { json.decodeFromString(OrbitalAuthSession.serializer(), it) }.getOrNull() } ?: return
@@ -116,6 +147,7 @@ class OrbitalAuth(
     }
 
     suspend fun signInWithPassword(email: String, password: String) {
+        val issuer = declaredIssuer()
         if (issuer != null) return adopt(sessionFromSignIn(issuerPost(issuer, "/v1/password/sign-in", buildJsonObject { put("app", issuer.app); put("email", email); put("password", password) })), persist = true)
         val cfg = requireConfig()
         val body = buildJsonObject { put("email", email); put("password", password); put("returnSecureToken", true) }
@@ -151,7 +183,7 @@ class OrbitalAuth(
     }
 
     suspend fun signInWithCustomToken(customToken: String) {
-        if (issuer != null) throw OrbitalAuthException.Provider("auth/operation-not-allowed: custom-token sign-in is not offered by the issuer", "auth/operation-not-allowed")
+        if (declaredIssuer() != null) throw OrbitalAuthException.Provider("auth/operation-not-allowed: custom-token sign-in is not offered by the issuer", "auth/operation-not-allowed")
         val cfg = requireConfig()
         val body = buildJsonObject { put("token", customToken); put("returnSecureToken", true) }
         val reply = post("${cfg.identityToolkitBase}/accounts:signInWithCustomToken?key=${cfg.apiKey}", body)
@@ -162,6 +194,7 @@ class OrbitalAuth(
     suspend fun refreshIfNeeded(marginMs: Long = 60_000) {
         val held = _session.value ?: return
         if (held.expiresAtMs - nowMs() > marginMs) return
+        val issuer = declaredIssuer()
         if (issuer != null) {
             val reply = try {
                 issuerPost(issuer, "/v1/refresh", buildJsonObject { put("app", issuer.app); put("refreshToken", held.refreshToken) })
@@ -187,6 +220,7 @@ class OrbitalAuth(
     suspend fun revokeAndSignOut() {
         val held = _session.value
         signOut()
+        val issuer = if (held != null) declaredIssuer() else null
         if (held != null && issuer != null) issuerPost(issuer, "/v1/sign-out", buildJsonObject { put("refreshToken", held.refreshToken) })
     }
 
@@ -200,7 +234,7 @@ class OrbitalAuth(
         onChange?.invoke(null)
     }
 
-    private fun requireIssuer(): OrbitalIssuerConfig = issuer ?: throw OrbitalAuthException.NotConfigured
+    private suspend fun requireIssuer(): OrbitalIssuerConfig = declaredIssuer() ?: throw OrbitalAuthException.NotConfigured
 
     private suspend fun issuerPost(iss: OrbitalIssuerConfig, path: String, body: JsonObject): JsonObject {
         val reply = try {

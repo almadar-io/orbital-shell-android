@@ -215,6 +215,54 @@ class OrbitalAuthTest {
         assertTrue(runCatching { OrbitalAuthDeclaration.read("https://a.io", malformed) }.exceptionOrNull() is OrbitalAuthException.Malformed)
     }
 
+    private val declaration = AuthReply(200, """{"issuer":"https://auth.example.io","app":"kflow","googleClientId":"g"}""")
+
+    private fun declaredAuth(config: OrbitalAuthConfig?, transport: FakeTransport, appOrigin: String?) =
+        OrbitalAuth(config, transport, MemoryStore(), CoroutineScope(Dispatchers.Unconfined), { epochMs }, neverSleep, appOrigin = appOrigin)
+
+    @Test
+    fun a_declared_app_origin_whose_auth_json_answers_200_signs_in_on_the_issuer() = runBlocking {
+        val transport = FakeTransport().apply { replies += declaration; replies += issuerReply(jwt("""{"sub":"u1"}""")) }
+        val sut = declaredAuth(production, transport, "https://kflow.example.io/")
+        sut.signInWithPassword("a@b.c", "pw")
+        assertEquals(listOf("GET https://kflow.example.io/__/auth.json", "POST https://auth.example.io/v1/password/sign-in"), transport.requests.map { "${it.first} ${it.second}" })
+        assertEquals(OrbitalIssuerConfig("https://auth.example.io", "kflow", "g"), sut.issuerConfig.value)
+    }
+
+    @Test
+    fun control_a_declared_app_origin_whose_auth_json_answers_404_signs_in_on_firebase() = runBlocking {
+        val transport = FakeTransport().apply { replies += AuthReply(404, ""); replies += signInReply(jwt("""{"sub":"u1"}""")) }
+        val sut = declaredAuth(production, transport, "https://kflow.example.io")
+        sut.signInWithPassword("a@b.c", "pw")
+        assertTrue(transport.requests[1].second.startsWith("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword"))
+        assertNull(sut.issuerConfig.value)
+    }
+
+    @Test
+    fun control_no_declared_app_origin_reads_no_declaration() = runBlocking {
+        val transport = FakeTransport().apply { replies += signInReply(jwt("""{"sub":"u1"}""")) }
+        declaredAuth(production, transport, null).signInWithPassword("a@b.c", "pw")
+        assertEquals(1, transport.requests.size)
+        assertTrue(transport.requests[0].second.startsWith("https://identitytoolkit.googleapis.com/"))
+    }
+
+    @Test
+    fun a_declaration_that_cannot_be_read_refuses_sign_in_and_never_falls_back_to_firebase() = runBlocking {
+        val transport = FakeTransport().apply { replies += AuthReply(500, "") }
+        val sut = declaredAuth(production, transport, "https://kflow.example.io")
+        val failure = runCatching { sut.signInWithPassword("a@b.c", "pw") }.exceptionOrNull() as OrbitalAuthException.Provider
+        assertEquals("auth/internal-error", failure.code)
+        assertEquals(1, transport.requests.size)
+    }
+
+    @Test
+    fun a_build_with_no_firebase_config_is_configured_by_its_declared_issuer() = runBlocking {
+        val issuerOnly = declaredAuth(null, FakeTransport().apply { replies += declaration }, "https://kflow.example.io")
+        assertTrue(issuerOnly.isConfigured)
+        val firebaseDeclared = declaredAuth(null, FakeTransport().apply { replies += AuthReply(404, "") }, "https://kflow.example.io")
+        assertFalse("control: a 404 with no Firebase config leaves sign-in unconfigured", firebaseDeclared.isConfigured)
+    }
+
     @Test
     fun a_google_id_token_is_posted_to_the_issuer_and_the_session_is_adopted() = runBlocking {
         val transport = FakeTransport().apply { replies += issuerReply(jwt("""{"sub":"u1"}""")) }
