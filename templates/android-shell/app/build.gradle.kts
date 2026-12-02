@@ -29,6 +29,8 @@ android {
         manifestPlaceholders["orbitalFirebaseApiKey"] = providers.gradleProperty("ORBITAL_FIREBASE_API_KEY").getOrElse("")
         manifestPlaceholders["orbitalFirebaseProjectId"] = providers.gradleProperty("ORBITAL_FIREBASE_PROJECT_ID").getOrElse("")
         manifestPlaceholders["orbitalAuthEmulatorHost"] = providers.gradleProperty("ORBITAL_AUTH_EMULATOR_HOST").getOrElse("")
+        // The app's web origin: sign-in reads <origin>/__/auth.json (200 = our issuer, 404 = Firebase). Blank reads nothing.
+        manifestPlaceholders["orbitalAppOrigin"] = providers.gradleProperty("ORBITAL_APP_ORIGIN").getOrElse("")
     }
 
     buildTypes {

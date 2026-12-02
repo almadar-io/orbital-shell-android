@@ -494,6 +494,19 @@ mod tests {
     }
 
     #[test]
+    fn template_declares_the_app_origin_the_sign_in_reads_its_auth_declaration_from() {
+        let gradle = std::fs::read_to_string(template_root().join("app/build.gradle.kts")).unwrap();
+        let manifest =
+            std::fs::read_to_string(template_root().join("app/src/main/AndroidManifest.xml")).unwrap();
+        assert!(gradle.contains(r#"manifestPlaceholders["orbitalAppOrigin"] = providers.gradleProperty("ORBITAL_APP_ORIGIN").getOrElse("")"#));
+        assert!(manifest.contains(r#"<meta-data android:name="OrbitalAppOrigin" android:value="${orbitalAppOrigin}" />"#));
+        assert!(
+            manifest.contains(r#"<meta-data android:name="OrbitalFirebaseApiKey""#),
+            "control: the Firebase declaration stays beside it"
+        );
+    }
+
+    #[test]
     fn template_ships_no_notes_specific_android_test() {
         assert!(!template_root().join("app/src/androidTest").exists());
         let gradle = std::fs::read_to_string(template_root().join("app/build.gradle.kts")).unwrap();

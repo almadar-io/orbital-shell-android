@@ -446,5 +446,6 @@ enum class KernelTransitionRejectionCode {
     @SerialName("locale-not-declared") localeNotDeclared,
     @SerialName("client-circuit-state-refused") clientCircuitStateRefused,
     @SerialName("repaint-failed") repaintFailed,
-    @SerialName("cascade-capped") cascadeCapped
+    @SerialName("cascade-capped") cascadeCapped,
+    @SerialName("not-client-sendable") notClientSendable
 }

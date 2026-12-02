@@ -4119,6 +4119,18 @@ mod tests {
     }
 
     #[test]
+    fn native_sign_in_reads_the_auth_declaration_of_the_build_declared_app_origin() {
+        let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
+        let auth = vm.find("    val auth = OrbitalAuth(").expect("auth missing");
+        let end = auth + vm[auth..].find("\n    )\n").unwrap();
+        assert!(vm[auth..end].contains("appOrigin = orbitalAppOrigin(application),"));
+        assert!(
+            vm[auth..end].contains("orbitalAuthConfig(application, DebugLaunch.authEmulatorHost),"),
+            "control: the Firebase config is still passed for a 404 declaration"
+        );
+    }
+
+    #[test]
     fn native_sign_in_emulator_override_is_a_debuggable_only_extra() {
         let module = OirModule::new("TestApp", "1.0.0");
         let activity = generate_generated_activity_file(&module).content;

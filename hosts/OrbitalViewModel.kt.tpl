@@ -85,12 +85,13 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     }}
     private val kernelJson = Json {{ ignoreUnknownKeys = true }}
 
-    /** Native sign-in (`OrbitalAuth`): the provider is build-declared; the session lives in the Keystore. */
+    /** Native sign-in (`OrbitalAuth`): the provider is build-declared (the app origin's `/__/auth.json`, else Firebase); the session lives in the Keystore. */
     val auth = OrbitalAuth(
         orbitalAuthConfig(application, DebugLaunch.authEmulatorHost),
         OkHttpAuthTransport(),
         KeystoreSessionStore(application),
         viewModelScope,
+        appOrigin = orbitalAppOrigin(application),
     )
     val session: StateFlow<OrbitalAuthSession?> = auth.session
     private val sessionBinding = OrbitalSessionBinding({{ api.authToken = it }})
