@@ -145,7 +145,8 @@ data class KernelEventRequest(
     val residence: KernelLegResidence? = null,
     val framesSince: Long? = null,
     val framesProtocol: Int? = null,
-    val heldPayload: Long? = null
+    val heldPayload: Long? = null,
+    val askedUnder: Long? = null
 )
 
 @Serializable
@@ -280,6 +281,11 @@ enum class KernelLifecycleEvent {
 data class KernelMountSeed(
     val trait: String,
     val event: KernelLifecycleEvent
+)
+
+@Serializable
+data class KernelRefusalWire(
+    val ended: String? = null
 )
 
 @Serializable

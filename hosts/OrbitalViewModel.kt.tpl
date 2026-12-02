@@ -866,7 +866,7 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun postLegReadingRefusal(orbital: String, leg: KernelServerLeg): Pair<Result<String>, Boolean> {{
         val answer = api.postServerLegAnswer(orbital, leg).getOrElse {{ return Result.failure<String>(it) to false }}
         return try {{
-            Result.success(answer.body) to OrbitalKernel.refusalOfAnswer(answer.status, answer.body).sessionEnded
+            Result.success(answer.body) to OrbitalKernel.refusalOfAnswer(answer.status, answer.body).ended != null
         }} catch (failure: KernelWireException) {{
             Result.failure<String>(failure) to false
         }}
