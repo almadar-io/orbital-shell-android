@@ -188,6 +188,116 @@ class OrbitalAuthTest {
         assertNull(OrbitalAuthConfig.declared("k", "p", null, null)?.emulatorHost)
     }
 
+    private val issuer = OrbitalIssuerConfig("https://auth.example.io/", "kflow", "gid.apps.googleusercontent.com")
+
+    private fun issuerReply(token: String, refresh: String = "r1", expiresIn: Int = 3600) =
+        AuthReply(200, """{"idToken":"$token","refreshToken":"$refresh","expiresIn":$expiresIn,"user":{"uid":"u1"}}""")
+
+    private fun issuerAuth(transport: FakeTransport, store: MemoryStore = MemoryStore(), nowMs: () -> Long = { epochMs }) =
+        OrbitalAuth(null, transport, store, CoroutineScope(Dispatchers.Unconfined), nowMs, neverSleep, issuer)
+
+    @Test
+    fun a_200_declaration_selects_the_issuer_and_a_404_selects_firebase() = runBlocking {
+        val ok = FakeTransport().apply { replies += AuthReply(200, """{"issuer":"https://auth.example.io","app":"kflow","googleClientId":"g"}""") }
+        val declared = OrbitalAuthDeclaration.read("https://kflow.example.io/", ok)
+        assertEquals(OrbitalAuthDeclaration.Issuer(OrbitalIssuerConfig("https://auth.example.io", "kflow", "g")), declared)
+        assertEquals("https://kflow.example.io/__/auth.json", ok.requests.first().second)
+
+        val missing = FakeTransport().apply { replies += AuthReply(404, "") }
+        assertEquals(OrbitalAuthDeclaration.Firebase, OrbitalAuthDeclaration.read("https://kflow.example.io", missing))
+    }
+
+    @Test
+    fun control_any_other_answer_or_a_malformed_declaration_is_an_error_not_a_fallback() = runBlocking {
+        val server = FakeTransport().apply { replies += AuthReply(500, "") }
+        assertTrue(runCatching { OrbitalAuthDeclaration.read("https://a.io", server) }.exceptionOrNull() is OrbitalAuthException.Provider)
+        val malformed = FakeTransport().apply { replies += AuthReply(200, """{"issuer":"https://auth.example.io"}""") }
+        assertTrue(runCatching { OrbitalAuthDeclaration.read("https://a.io", malformed) }.exceptionOrNull() is OrbitalAuthException.Malformed)
+    }
+
+    @Test
+    fun a_google_id_token_is_posted_to_the_issuer_and_the_session_is_adopted() = runBlocking {
+        val transport = FakeTransport().apply { replies += issuerReply(jwt("""{"sub":"u1"}""")) }
+        val store = MemoryStore()
+        val sut = issuerAuth(transport, store)
+        assertTrue(sut.isConfigured)
+
+        sut.signInWithGoogle("google-id-token")
+
+        assertEquals("https://auth.example.io/v1/google", transport.requests.first().second)
+        assertEquals("""{"app":"kflow","idToken":"google-id-token"}""", transport.requests.first().third)
+        assertEquals("u1", sut.session.value?.uid)
+        assertNotNull(store.data)
+    }
+
+    @Test
+    fun password_and_link_sign_in_reach_their_issuer_endpoints() = runBlocking {
+        val transport = FakeTransport().apply { repeat(5) { replies += issuerReply(jwt("""{"sub":"u1"}""")) }; replies.add(1, AuthReply(200, """{"sent":true}""")) }
+        val sut = issuerAuth(transport)
+        sut.signInWithPassword("a@b.c", "pw")
+        sut.sendSignInLink("a@b.c", "https://kflow.example.io/")
+        sut.signInWithEmailLink("a@b.c", "code1")
+        sut.signUpWithPassword("a@b.c", "pw", "A")
+        sut.completePasswordSet("a@b.c", "code2", "pw2")
+        assertEquals(
+            listOf("/v1/password/sign-in", "/v1/link/send", "/v1/link/complete", "/v1/password/sign-up", "/v1/password/set"),
+            transport.requests.map { it.second.removePrefix("https://auth.example.io") },
+        )
+    }
+
+    @Test
+    fun control_issuer_failures_carry_firebase_shaped_codes_and_store_nothing() = runBlocking {
+        val transport = FakeTransport().apply {
+            replies += AuthReply(401, """{"error":"wrong-credentials"}""")
+            replies += AuthReply(403, """{"error":"password-reset-required"}""")
+            replies += AuthReply(409, """{"error":"email-taken"}""")
+            replies += AuthReply(400, """{"error":"nope"}""")
+        }
+        val store = MemoryStore()
+        val sut = issuerAuth(transport, store)
+        suspend fun code(block: suspend () -> Unit) = (runCatching { block() }.exceptionOrNull() as OrbitalAuthException.Provider).code
+        assertEquals("auth/invalid-credential", code { sut.signInWithPassword("a@b.c", "x") })
+        assertEquals("auth/password-reset-required", code { sut.signInWithPassword("a@b.c", "x") })
+        assertEquals("auth/email-already-in-use", code { sut.signUpWithPassword("a@b.c", "x") })
+        assertEquals("auth/invalid-action-code", code { sut.signInWithEmailLink("a@b.c", "bad") })
+        assertNull(store.data)
+    }
+
+    @Test
+    fun the_issuer_refresh_rotates_the_pair_and_a_401_signs_the_user_out() = runBlocking {
+        val transport = FakeTransport().apply {
+            replies += issuerReply(jwt("""{"sub":"u1"}"""), expiresIn = 30)
+            replies += issuerReply(jwt("""{"sub":"u1"}"""), refresh = "r2")
+        }
+        val store = MemoryStore()
+        val sut = issuerAuth(transport, store)
+        sut.signInWithPassword("a@b.c", "pw")
+        sut.refreshIfNeeded()
+        assertEquals("https://auth.example.io/v1/refresh", transport.requests[1].second)
+        assertEquals("""{"app":"kflow","refreshToken":"r1"}""", transport.requests[1].third)
+        assertEquals("r2", sut.session.value?.refreshToken)
+
+        var clock = epochMs
+        val expiring = FakeTransport().apply {
+            replies += issuerReply(jwt("""{"sub":"u1"}"""), expiresIn = 30)
+            replies += AuthReply(401, """{"error":"invalid-refresh-token"}""")
+        }
+        val out = issuerAuth(expiring, store, nowMs = { clock })
+        out.signInWithPassword("a@b.c", "pw")
+        val failure = runCatching { out.refreshIfNeeded() }.exceptionOrNull()
+        assertEquals("auth/invalid-refresh-token", (failure as OrbitalAuthException.Provider).code)
+        assertNull(out.session.value)
+        assertNull(store.data)
+    }
+
+    @Test
+    fun the_issuer_does_not_offer_custom_tokens() = runBlocking {
+        val transport = FakeTransport()
+        val failure = runCatching { issuerAuth(transport).signInWithCustomToken("ct") }.exceptionOrNull() as OrbitalAuthException.Provider
+        assertEquals("auth/operation-not-allowed", failure.code)
+        assertTrue(transport.requests.isEmpty())
+    }
+
     private fun session(uid: String, token: String = jwt("""{"sub":"$uid","role":"admin"}""")) =
         OrbitalAuthSession(token, "r", 2_000_000_000L, uid)
 

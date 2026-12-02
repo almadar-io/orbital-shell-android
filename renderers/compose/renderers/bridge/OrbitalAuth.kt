@@ -40,12 +40,36 @@ data class OrbitalAuthConfig(val apiKey: String, val projectId: String, val emul
     }
 }
 
+/** The publisher's `/__/auth.json` when the app signs in on our own issuer. */
+data class OrbitalIssuerConfig(val issuer: String, val app: String, val googleClientId: String) {
+    val origin: String get() = issuer.trimEnd('/')
+}
+
+/** What `<app origin>/__/auth.json` selects: a 200 is the issuer, a 404 is Firebase; anything else is an error, never a fallback. */
+sealed class OrbitalAuthDeclaration {
+    data class Issuer(val config: OrbitalIssuerConfig) : OrbitalAuthDeclaration()
+    object Firebase : OrbitalAuthDeclaration()
+
+    companion object {
+        suspend fun read(appOrigin: String, transport: AuthTransport): OrbitalAuthDeclaration {
+            val reply = transport.send("GET", "${appOrigin.trimEnd('/')}/__/auth.json", null)
+            if (reply.status == 404) return Firebase
+            if (reply.status !in 200..299) throw OrbitalAuthException.Provider("auth/internal-error: /__/auth.json answered ${reply.status}", "auth/internal-error")
+            val parsed = runCatching { Json.parseToJsonElement(reply.body).jsonObject }.getOrNull()
+                ?: throw OrbitalAuthException.Malformed("/__/auth.json is not a JSON object")
+            fun field(name: String) = parsed[name]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: throw OrbitalAuthException.Malformed("/__/auth.json has no $name")
+            return Issuer(OrbitalIssuerConfig(field("issuer"), field("app"), field("googleClientId")))
+        }
+    }
+}
+
 @Serializable
 data class OrbitalAuthSession(val idToken: String, val refreshToken: String, val expiresAtMs: Long, val uid: String)
 
 sealed class OrbitalAuthException(message: String) : Exception(message) {
     object NotConfigured : OrbitalAuthException("Sign-in is not configured for this build")
-    class Provider(message: String) : OrbitalAuthException(message)
+    class Provider(message: String, val code: String? = null, val status: Int? = null) : OrbitalAuthException(message)
     class Malformed(what: String) : OrbitalAuthException("Unexpected sign-in response: $what")
 }
 
@@ -73,6 +97,7 @@ class OrbitalAuth(
     private val scope: CoroutineScope,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val sleepMs: suspend (Long) -> Unit = { delay(it) },
+    private val issuer: OrbitalIssuerConfig? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val lock = Any()
@@ -83,7 +108,7 @@ class OrbitalAuth(
     /** Fired after every change of the session: sign-in, refresh, restore, sign-out (`null`). */
     @Volatile var onChange: ((OrbitalAuthSession?) -> Unit)? = null
 
-    val isConfigured: Boolean get() = config != null
+    val isConfigured: Boolean get() = config != null || issuer != null
 
     fun loadStoredSession() {
         val stored = store.read()?.let { runCatching { json.decodeFromString(OrbitalAuthSession.serializer(), it) }.getOrNull() } ?: return
@@ -91,13 +116,42 @@ class OrbitalAuth(
     }
 
     suspend fun signInWithPassword(email: String, password: String) {
+        if (issuer != null) return adopt(sessionFromSignIn(issuerPost(issuer, "/v1/password/sign-in", buildJsonObject { put("app", issuer.app); put("email", email); put("password", password) })), persist = true)
         val cfg = requireConfig()
         val body = buildJsonObject { put("email", email); put("password", password); put("returnSecureToken", true) }
         val reply = post("${cfg.identityToolkitBase}/accounts:signInWithPassword?key=${cfg.apiKey}", body)
         adopt(sessionFromSignIn(reply), persist = true)
     }
 
+    suspend fun signUpWithPassword(email: String, password: String, name: String? = null) {
+        val iss = requireIssuer()
+        val body = buildJsonObject { put("app", iss.app); put("email", email); put("password", password); if (name != null) put("name", name) }
+        adopt(sessionFromSignIn(issuerPost(iss, "/v1/password/sign-up", body)), persist = true)
+    }
+
+    /** [googleIdToken] is the Google ID token the native Google sign-in yielded. */
+    suspend fun signInWithGoogle(googleIdToken: String) {
+        val iss = requireIssuer()
+        adopt(sessionFromSignIn(issuerPost(iss, "/v1/google", buildJsonObject { put("app", iss.app); put("idToken", googleIdToken) })), persist = true)
+    }
+
+    suspend fun sendSignInLink(email: String, continueUrl: String) {
+        val iss = requireIssuer()
+        issuerPost(iss, "/v1/link/send", buildJsonObject { put("app", iss.app); put("email", email); put("continueUrl", continueUrl) })
+    }
+
+    suspend fun signInWithEmailLink(email: String, code: String) {
+        val iss = requireIssuer()
+        adopt(sessionFromSignIn(issuerPost(iss, "/v1/link/complete", buildJsonObject { put("app", iss.app); put("email", email); put("code", code) })), persist = true)
+    }
+
+    suspend fun completePasswordSet(email: String, code: String, password: String) {
+        val iss = requireIssuer()
+        adopt(sessionFromSignIn(issuerPost(iss, "/v1/password/set", buildJsonObject { put("app", iss.app); put("email", email); put("code", code); put("password", password) })), persist = true)
+    }
+
     suspend fun signInWithCustomToken(customToken: String) {
+        if (issuer != null) throw OrbitalAuthException.Provider("auth/operation-not-allowed: custom-token sign-in is not offered by the issuer", "auth/operation-not-allowed")
         val cfg = requireConfig()
         val body = buildJsonObject { put("token", customToken); put("returnSecureToken", true) }
         val reply = post("${cfg.identityToolkitBase}/accounts:signInWithCustomToken?key=${cfg.apiKey}", body)
@@ -108,6 +162,16 @@ class OrbitalAuth(
     suspend fun refreshIfNeeded(marginMs: Long = 60_000) {
         val held = _session.value ?: return
         if (held.expiresAtMs - nowMs() > marginMs) return
+        if (issuer != null) {
+            val reply = try {
+                issuerPost(issuer, "/v1/refresh", buildJsonObject { put("app", issuer.app); put("refreshToken", held.refreshToken) })
+            } catch (e: OrbitalAuthException.Provider) {
+                if (e.status == 401) signOut()
+                throw e
+            }
+            adopt(sessionFromSignIn(reply), persist = true)
+            return
+        }
         val cfg = requireConfig()
         val body = buildJsonObject { put("grant_type", "refresh_token"); put("refresh_token", held.refreshToken) }
         val reply = post("${cfg.secureTokenBase}/token?key=${cfg.apiKey}", body)
@@ -119,6 +183,13 @@ class OrbitalAuth(
         adopt(OrbitalAuthSession(idToken, refreshToken, nowMs() + (expiresIn * 1000).toLong(), uid), persist = true)
     }
 
+    /** Revokes the refresh token at the issuer, then signs out locally; the local sign-out happens even when the revocation fails. */
+    suspend fun revokeAndSignOut() {
+        val held = _session.value
+        signOut()
+        if (held != null && issuer != null) issuerPost(issuer, "/v1/sign-out", buildJsonObject { put("refreshToken", held.refreshToken) })
+    }
+
     fun signOut() {
         synchronized(lock) {
             refreshJob?.cancel()
@@ -127,6 +198,25 @@ class OrbitalAuth(
         }
         store.delete()
         onChange?.invoke(null)
+    }
+
+    private fun requireIssuer(): OrbitalIssuerConfig = issuer ?: throw OrbitalAuthException.NotConfigured
+
+    private suspend fun issuerPost(iss: OrbitalIssuerConfig, path: String, body: JsonObject): JsonObject {
+        val reply = try {
+            transport.send("POST", "${iss.origin}$path", body.toString())
+        } catch (e: java.io.IOException) {
+            throw OrbitalAuthException.Provider("auth/network-request-failed", "auth/network-request-failed")
+        }
+        val parsed = runCatching { json.parseToJsonElement(reply.body).jsonObject }.getOrNull()
+        if (reply.status !in 200..299) {
+            val name = parsed?.get("error")?.jsonPrimitive?.contentOrNull ?: "status-${reply.status}"
+            val linkStep = path == "/v1/link/complete" || path == "/v1/password/set"
+            val code = ISSUER_ERROR_CODES[name]
+                ?: if (linkStep && reply.status < 500) "auth/invalid-action-code" else if (reply.status >= 500) "auth/internal-error" else "auth/$name"
+            throw OrbitalAuthException.Provider(code, code, reply.status)
+        }
+        return parsed ?: throw OrbitalAuthException.Malformed("non-JSON body (${reply.status})")
     }
 
     private fun requireConfig(): OrbitalAuthConfig = config ?: throw OrbitalAuthException.NotConfigured
@@ -166,6 +256,13 @@ class OrbitalAuth(
     }
 
     companion object {
+        private val ISSUER_ERROR_CODES = mapOf(
+            "wrong-credentials" to "auth/invalid-credential",
+            "password-reset-required" to "auth/password-reset-required",
+            "email-taken" to "auth/email-already-in-use",
+            "invalid-refresh-token" to "auth/invalid-refresh-token",
+        )
+
         /** The ID token's payload claims. The server verifies the token; the client only reads it, as the web does. */
         @OptIn(ExperimentalEncodingApi::class)
         fun claimsOf(idToken: String): JsonObject {
