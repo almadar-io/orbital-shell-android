@@ -141,6 +141,12 @@ sealed class KernelClientIn {
     @Serializable
     @SerialName("onScreen")
     data class OnScreen(val trait: String, val onScreen: Boolean) : KernelClientIn()
+    @Serializable
+    @SerialName("viewerLocale")
+    data class ViewerLocale(val locale: String? = null) : KernelClientIn()
+    @Serializable
+    @SerialName("emit")
+    data class Emit(val event: String, val payload: JsonElement? = null, val source: KernelBusEventSource? = null) : KernelClientIn()
 }
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -160,6 +166,9 @@ sealed class KernelClientOut {
     @SerialName("mounted")
     data class Mounted(val input: Long, val seeds: List<KernelMountedSeed>, val awaiting: List<KernelAwaitingTrait>) : KernelClientOut()
     @Serializable
+    @SerialName("awaiting")
+    data class Awaiting(val input: Long, val awaiting: List<KernelAwaitingTrait>) : KernelClientOut()
+    @Serializable
     @SerialName("entered")
     data class Entered(val input: Long, val seeds: List<KernelMountSeed>, val left: List<String>) : KernelClientOut()
     @Serializable
@@ -167,10 +176,10 @@ sealed class KernelClientOut {
     data class Folded(val input: Long, val response: KernelEventResponse) : KernelClientOut()
     @Serializable
     @SerialName("done")
-    data class Done(val input: Long, val responses: List<KernelEventResponse>, val rejections: List<KernelTransitionRejection>) : KernelClientOut()
+    data class Done(val input: Long, val responses: List<KernelEventResponse>, val rejections: List<KernelTransitionRejection>, val item: KernelFeedFolded? = null) : KernelClientOut()
     @Serializable
     @SerialName("failed")
-    data class Failed(val input: Long, val orbital: String? = null, val message: String) : KernelClientOut()
+    data class Failed(val input: Long, val orbital: String? = null, val trait: String? = null, val event: String? = null, val message: String, val cause: KernelFailedCause? = null, val item: KernelFeedFolded? = null) : KernelClientOut()
     @Serializable
     @SerialName("nextWake")
     data class NextWake(val inMs: Long? = null) : KernelClientOut()
@@ -274,6 +283,30 @@ data class KernelEventResponse(
     val transitions: List<KernelTransitionHop>? = null,
     val error: String? = null
 )
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("kind")
+sealed class KernelFailedCause {
+    @Serializable
+    @SerialName("refused")
+    data class Refused(val status: Int, val body: String) : KernelFailedCause()
+    @Serializable
+    @SerialName("unreachable")
+    data class Unreachable(val message: String) : KernelFailedCause()
+}
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("kind")
+sealed class KernelFeedFolded {
+    @Serializable
+    @SerialName("dispatch")
+    data class Dispatch(val orbital: String, val trait: String? = null, val event: String, val payload: JsonElement? = null) : KernelFeedFolded()
+    @Serializable
+    @SerialName("peer")
+    data class Peer(val event: String, val target: KernelLiveTarget, val trait: String? = null) : KernelFeedFolded()
+}
 
 @Serializable
 data class KernelFiredTick(
@@ -382,6 +415,9 @@ sealed class KernelLegAnswer {
     @Serializable
     @SerialName("unreachable")
     data class Unreachable(val message: String) : KernelLegAnswer()
+    @Serializable
+    @SerialName("noHost")
+    object NoHost : KernelLegAnswer()
 }
 
 @Serializable
@@ -395,6 +431,12 @@ enum class KernelLifecycleEvent {
     @SerialName("INIT") INIT,
     @SerialName("LOAD") LOAD,
     @SerialName("\$MOUNT") MOUNT
+}
+
+@Serializable
+enum class KernelLiveTarget {
+    @SerialName("peers") peers,
+    @SerialName("origin") origin
 }
 
 @Serializable

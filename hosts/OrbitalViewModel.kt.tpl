@@ -5,24 +5,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import generated.patterns.core.AlmadarTheme
 import generated.patterns.core.ColorMode
-import generated.patterns.core.KernelDispatchMode
-import generated.patterns.core.KernelDispatchResult
+import generated.patterns.core.KernelClientIn
+import generated.patterns.core.KernelClientOut
+import generated.patterns.core.KernelFrameIdentity
+import generated.patterns.core.KernelLegAnswer
+import generated.patterns.core.KernelLifecycleEvent
+import generated.patterns.core.KernelMountSeed
 import generated.patterns.core.KernelEventResponse
-import generated.patterns.core.KernelFrameOutcome
-import generated.patterns.core.KernelAppliedResult
-import generated.patterns.core.KernelFrameResult
 import generated.patterns.core.KernelWireException
 import generated.patterns.core.KernelFrameApply
 import generated.patterns.core.KernelFrameView
-import generated.patterns.core.KernelFramesResync
 import generated.patterns.core.KernelResolvedTheme
-import generated.patterns.core.KernelRoutedLeg
-import generated.patterns.core.KernelPlannedLeg
-import generated.patterns.core.KernelServerLeg
-import generated.patterns.core.KernelTraitEventPair
-import generated.patterns.core.KernelTraitSnapshot
-import generated.patterns.core.event
-import generated.patterns.core.trait
 import generated.patterns.core.KeystoreSessionStore
 import generated.patterns.core.OkHttpAuthTransport
 import generated.patterns.core.OrbitalAuth
@@ -34,6 +27,7 @@ import generated.patterns.core.ThemeTokensJson
 import generated.patterns.core.orbitalAuthConfig
 import generated.patterns.core.orbitalAppOrigin
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,10 +36,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -84,7 +77,6 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     private val api: OrbitalApi = OrbitalApi(DebugLaunch.apiBaseUrl ?: BASE_URL).also {{ client ->
         DebugLaunch.authToken?.let {{ client.authToken = it }}
     }}
-    private val kernelJson = Json {{ ignoreUnknownKeys = true }}
 
     /** Native sign-in (`OrbitalAuth`): the provider is build-declared (the app origin's `/__/auth.json`, else Firebase); the session lives in the Keystore. */
     val auth = OrbitalAuth(
@@ -96,7 +88,7 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     )
     val session: StateFlow<OrbitalAuthSession?> = auth.session
     private val sessionBinding = OrbitalSessionBinding({{ api.authToken = it }})
-    private var liveSubscription: LivePushSubscription? = null
+    private var feedStream: LiveFeedStream? = null
 
     fun signOut() {{
         auth.signOut()
@@ -190,7 +182,7 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
 
     /** The view lifecycle's report that a trait's rendered output entered or left the screen (`[visible]` ticks, EXEC-TICK-4). */
     fun setTraitOnScreen(traitName: String, onScreen: Boolean) {{
-        kernel?.setTraitOnScreen(traitName, onScreen)
+        post(KernelClientIn.OnScreen(traitName, onScreen), "$traitName on screen $onScreen")
     }}
 
     /** The host's `toggleMode` (the web `useTheme()` context): asks the kernel for the opposite mode
@@ -236,9 +228,8 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     // delay: by the trait whose content they stand in for, and by any other slot name.
     private val _awaitingMain = MutableStateFlow<Map<String, AwaitRender>>(emptyMap())
     private val _awaitingSlots = MutableStateFlow<Map<String, AwaitRender>>(emptyMap())
-    private val awaitingLegs = mutableMapOf<Long, Int>()
+    private val awaitingPending = mutableSetOf<Long>()
     private val awaitingRaised = mutableMapOf<Long, List<AwaitRender>>()
-    private var nextAwaitToken = 0L
 
     /** `traitContent`, with a `skeleton` node for an awaiting trait that has not rendered yet. */
     val contentWithAwaiting: StateFlow<Map<String, JsonElement>> = combine(_traitContent, _awaitingMain, _paintGeneration) {{ content, awaiting, _ ->
@@ -298,11 +289,6 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     var isReady: Boolean by mutableStateOf(false)
         private set
 
-    /** True when the schema declares at least one tick, read once at kernel mount:
-     *  the app root runs a frame loop only then. */
-    var hasTicks: Boolean by mutableStateOf(false)
-        private set
-
     // Seeded from `ThemeTokensJson.fallback` until the kernel snapshot
     // (loaded off the main thread at construction) resolves `@currentTheme`.
     var themeTokens: ThemeTokensJson by mutableStateOf(ThemeTokensJson.fallback)
@@ -320,16 +306,25 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     private val clientId = UUID.randomUUID().toString()
 
     private var kernel: OrbitalKernel? = null
+    /** The resolved program file the kernel was made from; `register` posts it as it is. */
+    private var programFile: java.io.File? = null
     private val kernelReady = CompletableDeferred<Unit>()
 
-    /** The client kernel's server-leg collector is shared per handle, so every call that can drive a cascade runs one at a time, in arrival order. */
-    private val kernelCalls = Mutex()
+    /** What each posted input was, for its failure notice only. */
+    private val posted = mutableMapOf<Long, String>()
+    private var wake: Job? = null
 
     private val effectHandlers = EffectHandlers(_uiSlots, _traitContent, _mainOrder, _lastMainWriter, EMBEDDED_TRAITS, _navigationEvents, _notifications, this::answerHostAsk) {{
         trait, event, payload -> sendEvent(trait, event, payload)
     }}
 
     init {{
+        // Every navigation tells the kernel the route it opens; the kernel decides what that posts (EXEC-SEED-2).
+        viewModelScope.launch {{
+            merge(_navigationEvents, _rootReplacements).collect {{ route ->
+                post(KernelClientIn.Mount(route = route, seeds = emptyList()), "open $route")
+            }}
+        }}
         viewModelScope.launch(Dispatchers.IO) {{
             // The program can be tens of MB: it is streamed to a file the native kernel reads, never held as a JVM string.
             val schemaFile = runCatching {{
@@ -359,9 +354,7 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }}
             kernel = created
-            api.register(schemaFile)
-                .mapCatching {{ answer -> created.declareTopology(answer) }}
-                .onFailure {{ e -> android.util.Log.e("Orbital", "the host's register answer was not taken: ${{e.message}}", e) }}
+            programFile = schemaFile
             val snap = try {{
                 created.snapshot()
             }} catch (failure: KernelWireException) {{
@@ -375,11 +368,11 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
                 snap.theme?.let {{ applyResolvedTheme(it) }}
                 canvasTheme = snap.canvasTheme
                 motion = snap.motion
-                hasTicks = created.tickCount > 0
                 isReady = true
             }}
             adoptStoredSession()
-            openLivePush()
+            postKept()
+            post(KernelClientIn.FeedStart, "feed start")
             kernelReady.complete(Unit)
         }}
     }}
@@ -394,18 +387,15 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
         auth.onChange = {{ next -> viewModelScope.launch(Dispatchers.Main) {{ applySession(next) }} }}
     }}
 
-    private fun openLivePush() {{
-        liveSubscription?.cancel()
-        liveSubscription = api.openLivePush {{ item -> onLivePushItem(item) }}
-    }}
-
     /** Binds the session's token; the server verifies it and binds the identity. A different identity re-enters
      *  the app under it, as the web does: the live-push channel reconnects signed and every trait INITs again.
      *  A token refresh of the same identity changes neither. */
     private fun applySession(next: OrbitalAuthSession?) {{
         val identityChanged = sessionBinding.apply(next)
         if (!identityChanged || !isReady) return
-        openLivePush()
+        post(KernelClientIn.FeedStop, "feed stop")
+        post(KernelClientIn.FeedStart, "feed start")
+        mountGeneration += 1
         initAllTraits()
     }}
 
@@ -439,29 +429,6 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
         if (route != startRoute) viewModelScope.launch {{ _rootReplacements.emit(route) }}
     }}
 
-    /** Ignore a broadcast this SAME client originated (already realized
-     * locally by the dispatch that produced it) — feed every other item's
-     * event through the kernel exactly like a local dispatch, then fold. */
-    private fun onLivePushItem(item: LiveBroadcastItem) {{
-        if (item.originClientId == clientId) return
-        val trait = item.source?.trait ?: return
-        viewModelScope.launch {{
-            val k = kernel ?: return@launch
-            val payloadJson = item.payload?.let {{ kernelJson.encodeToString(JsonElement.serializer(), it) }}
-            val result = try {{
-                kernelCalls.withLock {{ withContext(Dispatchers.Default) {{ k.dispatch(trait, null, item.event, payloadJson) }} }}
-            }} catch (failure: KernelWireException) {{
-                android.util.Log.e("Orbital", "live-push dispatch failed: trait=$trait event=${{item.event}} error=${{failure.message}}")
-                return@launch
-            }}
-            android.util.Log.i(
-                "Orbital",
-                "live-push dispatch trait=$trait event=${{item.event}} mode=${{result.mode}}"
-            )
-            foldResponse(result.response)
-        }}
-    }}
-
     /**
      * Seeds `states[trait]` from the declared initial state if not already
      * set (before the kernel snapshot lands). No dispatch: `INIT` fires
@@ -483,13 +450,19 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     fun initAllTraits() {{
         viewModelScope.launch {{
             kernelReady.await()
-            kernel?.remount(TRAITS_WITH_INIT)
-            TRAITS_WITH_INIT.forEach {{ trait ->
-                initTrait(trait)
-                sendEvent(trait, "INIT")
-            }}
+            enteredTraits.clear()
+            enteredTraits += TRAITS_WITH_INIT
+            post(KernelClientIn.Enter(mountKey = mountKey(), traits = enteredTraits.toList()), "enter")
+            TRAITS_WITH_INIT.forEach {{ initTrait(it) }}
+            post(KernelClientIn.Mount(seeds = TRAITS_WITH_INIT.map {{ KernelMountSeed(it, KernelLifecycleEvent.INIT) }}), "mount")
         }}
     }}
+
+    /** The traits this app's page holds: every INIT trait, then each gated page's traits once its viewer is admitted. */
+    private val enteredTraits = linkedSetOf<String>()
+    /** Bumped when the identity changes, so the app re-enters as a new mount and every trait INITs afresh. */
+    private var mountGeneration = 0
+    private fun mountKey() = "app#$mountGeneration"
 
     /** Viewer each gated trait was last INITed for: a new viewer re-INITs it (the web keys the page by viewer). */
     private val gatedInitViewer = mutableMapOf<String, String>()
@@ -504,137 +477,187 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
             kernelReady.await()
             val pending = GATED_PAGE_TRAITS[path].orEmpty().filter {{ gatedInitViewer[it] != viewer }}
             if (pending.isEmpty()) return@launch
-            kernel?.mount(pending)
+            enteredTraits += pending
+            post(KernelClientIn.Enter(mountKey = mountKey(), traits = enteredTraits.toList()), "enter $path")
             pending.forEach {{ trait ->
                 gatedInitViewer[trait] = viewer
                 initTrait(trait)
-                sendEvent(trait, "INIT")
             }}
+            post(KernelClientIn.Mount(seeds = pending.map {{ KernelMountSeed(it, KernelLifecycleEvent.INIT) }}), "mount $path")
         }}
     }}
 
-    /**
-     * Dispatch one event through the in-app kernel and fold the result —
-     * `ClientKernel::dispatch`'s three-mode circuit (`DispatchMode`):
-     * `hybridClientOnly` posts only the leg its cascade produced; `runtimeOptimistic` posts the server
-     * leg in the background and restores the pre-dispatch snapshot on
-     * failure; `persistedAwaited` posts and awaits before this call
-     * completes. `emittedEvents` on the response is NOT re-dispatched — the
-     * kernel already fanned those out internally.
-     */
+    /** Post one event into the client port; the kernel runs it, posts its legs and orders them (EXEC-DIST-10). */
     fun sendEvent(
         trait: String,
         event: String,
         payload: JsonElement? = null,
         entityId: String? = null
     ) {{
-        viewModelScope.launch {{
-            val k = kernel
-            if (k == null) {{
-                android.util.Log.e("Orbital", "sendEvent before kernel ready: trait=$trait event=$event")
-                return@launch
-            }}
-            val payloadJson = payload?.let {{ kernelJson.encodeToString(JsonElement.serializer(), it) }}
-            val result = try {{
-                kernelCalls.withLock {{ withContext(Dispatchers.Default) {{ k.dispatch(trait, entityId, event, payloadJson) }} }}
-            }} catch (failure: KernelWireException) {{
-                val err = failure.message
-                android.util.Log.e("Orbital", "dispatch failed: trait=$trait event=$event error=$err")
-                _notifications.emit("Event failed ($trait/$event): $err")
-                return@launch
-            }}
-            android.util.Log.i("Orbital", "dispatch trait=$trait event=$event mode=${{result.mode}} serverLegs=${{result.serverLegs.size}}")
-            foldDispatch(trait, result)
-        }}
+        post(KernelClientIn.Dispatch(trait = trait, entityId = entityId, event = event, payload = payload), "$trait/$event")
     }}
 
     /**
-     * The one fold of a kernel dispatch envelope: the local response applies
-     * immediately, then the resolved `DispatchMode` decides the server leg's
-     * fate. A tapped event and a tick's `emit` cascade both land here.
+     * Post [input] in call order, run the port off the main thread, then act on what it asks. The kernel owns the jobs,
+     * their order, the session revival and the rollbacks; this only moves bytes and paints.
      */
-    private suspend fun foldDispatch(trait: String, result: KernelDispatchResult) {{
-        foldResponse(result.response)
-        val k = kernel ?: return
-        val plan = try {{
-            kernelCalls.withLock {{ k.planDispatch(result) }}
+    private fun post(input: KernelClientIn, label: String) {{
+        viewModelScope.launch {{
+            val k = kernel
+            if (k == null) {{
+                android.util.Log.e("Orbital", "post before kernel ready: $label")
+                return@launch
+            }}
+            val number = try {{
+                k.post(input)
+            }} catch (failure: KernelWireException) {{
+                android.util.Log.e("Orbital", "post refused: $label: ${{failure.message}}")
+                _notifications.emit("Event failed ($label): ${{failure.message}}")
+                return@launch
+            }}
+            posted[number] = label
+            runAndDrain(k)
+        }}
+    }}
+
+    private suspend fun runAndDrain(k: OrbitalKernel) {{
+        val outs = try {{
+            withContext(Dispatchers.Default) {{
+                k.run(android.os.SystemClock.uptimeMillis())
+                k.take()
+            }}
         }} catch (failure: KernelWireException) {{
-            android.util.Log.e("Orbital", "planDispatch failed: trait=$trait error=${{failure.message}}")
-            _notifications.emit("Event failed ($trait/${{result.seed.event}}): ${{failure.message}}")
+            android.util.Log.e("Orbital", "the port's outs were not read: ${{failure.message}}")
+            _notifications.emit(failure.message ?: "the port's outs were not read")
             return
         }}
-        val awaitToken = beginAwaiting(plan.awaiting.flatMap {{ AwaitRenders.matching(it) }}, plan.legs.size)
+        outs.forEach {{ act(k, it) }}
+    }}
 
-        when (result.mode) {{
-            KernelDispatchMode.hybridClientOnly -> {{
-                // A `local` seed only carries a leg when its cascade reached a
-                // server-bound trait; the kernel planned it, so it is posted
-                // and applied/restored/abandoned like any other leg.
-                for (planned in plan.legs) {{
-                    android.util.Log.i("Orbital", "posting cascade server leg for local seed trait=$trait event=${{planned.leg.event}}")
-                    try {{
-                        postServerLegAndFold(trait, planned, result.snapshot, result.seed.event)
-                    }} finally {{
-                        endAwaitingLeg(awaitToken)
-                    }}
-                }}
+    /** One thing the port asks: raw HTTP for `register` and `post`, paint for `local` and `done`, one timer for `nextWake`. */
+    private suspend fun act(k: OrbitalKernel, out: KernelClientOut) {{
+        when (out) {{
+            is KernelClientOut.Register -> viewModelScope.launch {{
+                val file = programFile ?: return@launch
+                val answer = withContext(Dispatchers.IO) {{ api.register(file) }}.toLegAnswer()
+                post(KernelClientIn.Registered(answer), "register")
             }}
-            KernelDispatchMode.runtimeOptimistic -> {{
-                for (planned in plan.legs) {{
-                    // Posted in the background — this dispatch is already
-                    // committed locally, the leg only reconciles/persists.
+            is KernelClientOut.Post -> viewModelScope.launch {{
+                val answer = withContext(Dispatchers.IO) {{ api.postServerLegAnswer(out.orbital, out.leg) }}.toLegAnswer()
+                post(KernelClientIn.Answer(out.ask, answer), "answer ${{out.ask}} (${{out.orbital}}/${{out.leg.event}})")
+            }}
+            is KernelClientOut.Local -> {{
+                out.responses.forEach {{ foldResponse(it) }}
+                raiseAwaiting(out.input, out.awaiting.flatMap {{ AwaitRenders.matching(it) }})
+            }}
+            is KernelClientOut.Mounted -> {{
+                out.seeds.forEach {{ foldResponse(it.response) }}
+                raiseAwaiting(out.input, out.awaiting.flatMap {{ AwaitRenders.matching(it) }})
+            }}
+            is KernelClientOut.Awaiting -> raiseAwaiting(out.input, out.awaiting.flatMap {{ AwaitRenders.matching(it) }})
+            is KernelClientOut.Entered -> {{
+                if (out.left.isNotEmpty()) android.util.Log.i("Orbital", "left the page: ${{out.left.joinToString()}}")
+                if (out.seeds.isNotEmpty()) post(KernelClientIn.Mount(seeds = out.seeds), "mount entered")
+            }}
+            is KernelClientOut.Folded -> foldResponse(out.response)
+            is KernelClientOut.Done -> {{
+                val label = posted.remove(out.input) ?: "input ${{out.input}}"
+                out.responses.forEach {{ foldResponse(it) }}
+                out.rejections.forEach {{ rejection ->
+                    android.util.Log.w("Orbital", "$label: ${{rejection.code}} trait=${{rejection.trait}} event=${{rejection.event}} from=${{rejection.from}}")
+                }}
+                clearAwaiting(out.input)
+            }}
+            is KernelClientOut.Failed -> {{
+                val label = posted.remove(out.input) ?: "input ${{out.input}}"
+                val where = out.orbital?.let {{ " on $it" }}.orEmpty()
+                clearAwaiting(out.input)
+                android.util.Log.e("Orbital", "failed: $label$where: ${{out.message}}")
+                _notifications.emit("Event failed ($label$where): ${{out.message}}")
+            }}
+            is KernelClientOut.KeepIdentity -> kept.edit().apply {{
+                val identity = out.identity
+                if (identity == null) remove(KEPT_IDENTITY) else putString(KEPT_IDENTITY, keptJson.encodeToString(KernelFrameIdentity.serializer(), identity))
+            }}.apply()
+            is KernelClientOut.KeepLocale -> kept.edit().apply {{
+                val locale = out.locale
+                if (locale == null) remove(KEPT_LOCALE) else putString(KEPT_LOCALE, locale)
+            }}.apply()
+            is KernelClientOut.OpenFeed -> openFeed(out.since)
+            is KernelClientOut.CloseFeed -> {{
+                feedStream?.cancel()
+                feedStream = null
+            }}
+            is KernelClientOut.NextWake -> {{
+                wake?.cancel()
+                wake = out.inMs?.let {{ delayMs ->
                     viewModelScope.launch {{
-                        try {{
-                            postServerLegAndFold(trait, planned, result.snapshot, result.seed.event)
-                        }} finally {{
-                            endAwaitingLeg(awaitToken)
-                        }}
-                    }}
-                }}
-            }}
-            KernelDispatchMode.persistedAwaited -> {{
-                for (planned in plan.legs) {{
-                    try {{
-                        postServerLegAndFold(trait, planned, result.snapshot, result.seed.event)
-                    }} finally {{
-                        endAwaitingLeg(awaitToken)
+                        delay(delayMs)
+                        post(KernelClientIn.Wake, "wake")
                     }}
                 }}
             }}
         }}
     }}
 
-    private var loggedDroppedServerEffects = false
+    /** What the kernel asked to keep from an earlier start (`keepIdentity`/`keepLocale`), in the app's private store. */
+    private val kept by lazy {{ getApplication<Application>().getSharedPreferences(KEPT_STORE, android.content.Context.MODE_PRIVATE) }}
+    private val keptJson = Json {{ ignoreUnknownKeys = true }}
 
-    /** Raise `predicted` once the dispatch's legs outlast the theme's busy delay (never when the
-     *  theme turns the awaiting skeleton off); null when nothing is predicted or nothing is posted. */
-    private fun beginAwaiting(predicted: List<AwaitRender>, legs: Int): Long? {{
+    /** Hand the kernel what it kept at the last start; it takes them only while no server frame set them. */
+    private fun postKept() {{
+        val identity = kept.getString(KEPT_IDENTITY, null)?.let {{ raw ->
+            runCatching {{ keptJson.decodeFromString(KernelFrameIdentity.serializer(), raw) }}
+                .onFailure {{ android.util.Log.e("Orbital", "the kept identity is not a KernelFrameIdentity: ${{it.message}}") }}
+                .getOrNull()
+        }}
+        val locale = kept.getString(KEPT_LOCALE, null)
+        if (identity != null || locale != null) post(KernelClientIn.Kept(identity, locale), "kept")
+    }}
+
+    /** Open the stream the port asked for and post what it reports, raw; the port reads, dedupes and reopens it. */
+    private fun openFeed(since: String?) {{
+        feedStream?.cancel()
+        feedStream = null
+        viewModelScope.launch {{
+            val ticket = withContext(Dispatchers.IO) {{ api.mintFeedTicket(clientId) }}.getOrElse {{ e ->
+                android.util.Log.e("Orbital", "live feed ticket failed: ${{e.message}}")
+                post(KernelClientIn.FeedClosed(refused = true), "feed closed")
+                return@launch
+            }}
+            feedStream = api.openFeed(clientId, ticket, since, object : LiveFeedListener {{
+                override fun opened() {{ viewModelScope.launch {{ post(KernelClientIn.FeedOpened, "feed opened") }} }}
+                override fun frame(id: String?, data: String) {{ viewModelScope.launch {{ post(KernelClientIn.FeedFrame(id, data), "feed frame ${{id.orEmpty()}}") }} }}
+                override fun closed(refused: Boolean) {{ viewModelScope.launch {{ post(KernelClientIn.FeedClosed(refused), "feed closed") }} }}
+            }})
+        }}
+    }}
+
+    private fun Result<OrbitalAnswer>.toLegAnswer(): KernelLegAnswer = fold(
+        onSuccess = {{ KernelLegAnswer.Answered(it.status, it.body) }},
+        onFailure = {{ KernelLegAnswer.Unreachable(it.message ?: it.toString()) }},
+    )
+
+    /** Raise `predicted` once input [input]'s legs outlast the theme's busy delay (never when the theme turns the awaiting skeleton off); an input that later awaits more adds to what it raised. */
+    private fun raiseAwaiting(input: Long, predicted: List<AwaitRender>) {{
         val motion = AlmadarTheme.resolve(themeTokens, themeMode, AlmadarTheme.fallback).motion
-        if (!motion.awaitingSkeleton || legs == 0 || predicted.isEmpty()) return null
-        val token = nextAwaitToken++
-        awaitingLegs[token] = legs
+        if (!motion.awaitingSkeleton || predicted.isEmpty()) return
+        awaitingPending += input
         viewModelScope.launch {{
             delay(motion.busyDelayMs.toLong())
-            if (token !in awaitingLegs) return@launch
-            awaitingRaised[token] = predicted
+            if (input !in awaitingPending) return@launch
+            awaitingRaised[input] = awaitingRaised[input].orEmpty() + predicted
             predicted.forEach {{ render ->
                 if (framesTrait(render)) _awaitingMain.value = _awaitingMain.value + (render.trait to render)
                 else _awaitingSlots.value = _awaitingSlots.value + (render.slot to render)
             }}
         }}
-        return token
     }}
 
-    /** One leg of the dispatch settled; the last one clears the skeletons it raised. */
-    private fun endAwaitingLeg(token: Long?) {{
-        if (token == null) return
-        val left = awaitingLegs[token] ?: return
-        if (left > 1) {{
-            awaitingLegs[token] = left - 1
-            return
-        }}
-        awaitingLegs.remove(token)
-        awaitingRaised.remove(token)?.forEach {{ render ->
+    /** Input [input] settled or failed: clear the skeletons it raised. */
+    private fun clearAwaiting(input: Long) {{
+        awaitingPending -= input
+        awaitingRaised.remove(input)?.forEach {{ render ->
             if (framesTrait(render)) _awaitingMain.value = _awaitingMain.value - render.trait
             else _awaitingSlots.value = _awaitingSlots.value - render.slot
         }}
@@ -650,38 +673,16 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     private fun errorStateNode(message: String): JsonElement =
         JsonObject(mapOf("type" to JsonPrimitive("error-state"), "message" to JsonPrimitive(message)))
 
-    /** Stops the tick clock (app left the foreground); ticks and their phase are kept. */
+    /** The app left the foreground: the tick clock stops (ticks and their phase kept) and the page is away. */
     fun framePause() {{
-        kernel?.framePause()
+        post(KernelClientIn.Pause, "pause")
+        post(KernelClientIn.Presence(away = true), "away")
     }}
 
-    /** Restarts it; the paused span is never counted, so no tick bursts. */
+    /** The app is back: the clock restarts (the paused span never counted) and the page is present again. */
     fun frameResume() {{
-        kernel?.frameResume()
-    }}
-
-    /**
-     * One composition frame: the kernel runs every due tick and hands back ONE envelope, folded
-     * through the same paths a dispatch uses. `nowMs` is the frame clock's monotonic time.
-     */
-    suspend fun runFrame(nowMs: Long) {{
-        val k = kernel ?: return
-        when (val outcome = kernelCalls.withLock {{ withContext(Dispatchers.Default) {{ k.frame(nowMs) }} }}) {{
-            KernelFrameOutcome.Idle -> Unit
-            is KernelFrameOutcome.Failed -> android.util.Log.e("Orbital", "frame failed: ${{outcome.message}}")
-            is KernelFrameOutcome.Fired -> foldFrame(outcome.frame)
-        }}
-    }}
-
-    /** The tick response folds like a dispatch response; each tick `emit` cascade folds (and posts its server leg) like a tapped event on the emitting trait. */
-    private suspend fun foldFrame(frame: KernelFrameResult) {{
-        foldResponse(frame.response)
-        frame.dispatches.forEach {{ foldDispatch(it.trait, it.dispatch) }}
-        frame.errors.forEach {{ android.util.Log.e("Orbital", "tick failed: $it") }}
-        if (frame.droppedServerEffects > 0 && !loggedDroppedServerEffects) {{
-            loggedDroppedServerEffects = true
-            android.util.Log.e("Orbital", "a tick delegated ${{frame.droppedServerEffects}} server effect(s); ticks have no server leg, so they were discarded")
-        }}
+        post(KernelClientIn.Resume, "resume")
+        post(KernelClientIn.Presence(away = false), "present")
     }}
 
     /**
@@ -718,192 +719,15 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
         _paintGeneration.value += 1
     }}
 
-    /**
-     * Post one server leg and fold the outcome — success applies it to the
-     * kernel (`kernel.applyServerResponse`, landing every server-assigned
-     * trait's new state); a `success:false`/undecodable/transport failure
-     * restores the pre-dispatch snapshot (when one exists — `persistedAwaited`
-     * never produces one, nothing to restore there) and surfaces the error.
-     * Each leg the fold itself owes the host (an own continuation such as a
-     * refetch after a persist's success) is then posted and folded in turn, in
-     * order, until none is owed (EXEC-DIST-10), as the native `ClientKernel`
-     * does; a failed owed leg is surfaced and never rolls back the confirmed
-     * leg that owed it.
-     */
-    private suspend fun postServerLegAndFold(
-        requestTrait: String,
-        planned: KernelPlannedLeg,
-        snapshot: KernelTraitSnapshot?,
-        seedEvent: String
-    ) {{
-        val k = kernel ?: return
-        val orbital = planned.orbital
-        val alreadyDelivered = planned.alreadyDelivered
-        suspend fun restore(error: String) {{
-            if (snapshot != null) {{
-                _states.value = _states.value + (requestTrait to snapshot.state)
-                try {{
-                    foldResponse(kernelCalls.withLock {{ k.restore(requestTrait, null, snapshot) }})
-                }} catch (failure: KernelWireException) {{
-                    android.util.Log.e("Orbital", "restore of $requestTrait failed: ${{failure.message}}")
-                }}
-            }}
-        }}
-        val leg = if (planned.keepsState) planned.leg else try {{
-            kernelCalls.withLock {{ k.statefulLeg(planned.leg) }}
-        }} catch (failure: KernelWireException) {{
-            val reason = failure.message ?: "statefulLeg failed"
-            restore(reason)
-            android.util.Log.e("Orbital", "statefulLeg failed: trait=$requestTrait event=${{planned.leg.event}} error=$reason")
-            _notifications.emit("Event failed ($requestTrait/${{planned.leg.event}}): $reason")
-            return
-        }}
-        postReseeding(k, orbital, leg)
-            .onSuccess {{ raw ->
-                val decoded = runCatching {{ kernelJson.decodeFromString(KernelEventResponse.serializer(), raw) }}
-                    .getOrNull()
-                if (decoded != null && decoded.success) {{
-                    // `KernelAppliedResult.applied` reuses the (trait, event) pair
-                    // shape for (trait, newState) — see kernel_c_api.rs's `AppliedWire`.
-                    val appliedResult = try {{
-                        Result.success(kernelCalls.withLock {{ k.applyServerResponse(raw, alreadyDelivered) }})
-                    }} catch (failure: KernelWireException) {{
-                        Result.failure<KernelAppliedResult>(failure)
-                    }}
-                    val applied = appliedResult.getOrNull()
-                    if (applied == null) {{
-                        val reason = appliedResult.exceptionOrNull()?.message ?: "applyServerResponse failed"
-                        restore(reason)
-                        android.util.Log.e("Orbital", "applyServerResponse failed: trait=$requestTrait event=${{leg.event}} error=$reason")
-                        _notifications.emit("Event failed ($requestTrait/${{leg.event}}): $reason")
-                    }} else {{
-                        applied.applied.forEach {{ pair ->
-                            _states.value = _states.value + (pair.trait to pair.event)
-                        }}
-                        foldResponse(applied.response)
-                        applied.resync?.let {{ resync -> resyncFrames(resync, orbital) }}
-                        postOwedLegs(applied.serverLegs, requestTrait)
-                    }}
-                }} else {{
-                    val message = decoded?.error ?: decoded?.guardFailed ?: "malformed server response"
-                    restore(message)
-                    android.util.Log.e("Orbital", "server leg rejected: trait=$requestTrait event=${{leg.event}} error=$message")
-                    _notifications.emit("Event failed ($requestTrait/${{leg.event}}): $message")
-                }}
-            }}
-            .onFailure {{ throwable ->
-                restore(throwable.message ?: throwable.toString())
-                android.util.Log.e("Orbital", "postServerLeg failed: trait=$requestTrait event=${{leg.event}}", throwable)
-                _notifications.emit("Event failed ($requestTrait/${{leg.event}}): ${{throwable.message ?: throwable.toString()}}")
-            }}
-    }}
-
-    /** Posts the legs a fold owes the host, first to last; a leg's own fold appends the legs it owes behind them. */
-    private suspend fun postOwedLegs(owed: List<KernelRoutedLeg>, requestTrait: String) {{
-        val k = kernel ?: return
-        val queue = ArrayDeque(owed)
-        while (queue.isNotEmpty()) {{
-            val next = queue.removeFirst()
-            val failure = postReseeding(k, next.orbital, next.leg).fold(
-                onSuccess = {{ raw ->
-                    val decoded = runCatching {{ kernelJson.decodeFromString(KernelEventResponse.serializer(), raw) }}.getOrNull()
-                    if (decoded == null || !decoded.success) {{
-                        decoded?.error ?: decoded?.guardFailed ?: "malformed server response"
-                    }} else {{
-                        val appliedResult = try {{
-                            Result.success(kernelCalls.withLock {{ k.applyServerResponse(raw, emptyList()) }})
-                        }} catch (failure: KernelWireException) {{
-                            Result.failure<KernelAppliedResult>(failure)
-                        }}
-                        val applied = appliedResult.getOrNull()
-                        if (applied == null) {{
-                            appliedResult.exceptionOrNull()?.message ?: "applyServerResponse failed"
-                        }} else {{
-                            applied.applied.forEach {{ pair -> _states.value = _states.value + (pair.trait to pair.event) }}
-                            foldResponse(applied.response)
-                            applied.resync?.let {{ resync -> resyncFrames(resync, next.orbital) }}
-                            queue.addAll(applied.serverLegs)
-                            null
-                        }}
-                    }}
-                }},
-                onFailure = {{ throwable -> throwable.message ?: throwable.toString() }}
-            )
-            if (failure != null) {{
-                android.util.Log.e("Orbital", "owed leg failed: trait=$requestTrait event=${{next.leg.event}} error=$failure")
-                _notifications.emit("Event failed ($requestTrait/${{next.leg.event}}): $failure")
-                return
-            }}
-        }}
-    }}
-
-    /** The host numbered frames past the version the kernel holds: post the `$FRAMES` request the kernel builds and fold the snapshot it answers. */
-    private suspend fun resyncFrames(resync: KernelFramesResync, orbital: String) {{
-        val k = kernel ?: return
-        val ask = try {{
-            kernelCalls.withLock {{ k.resyncLeg(resync.session, resync.since) }}
-        }} catch (failure: KernelWireException) {{
-            _notifications.emit(failure.message ?: "frames resync failed")
-            return
-        }}
-        postReseeding(k, orbital, ask).onSuccess {{ raw ->
-            try {{
-                foldResponse(kernelCalls.withLock {{ k.applyServerResponse(raw, emptyList()) }}.response)
-            }} catch (failure: KernelWireException) {{
-                _notifications.emit(failure.message ?: "frames resync failed")
-            }}
-        }}
-    }}
-
-    /** Posts `leg` and asks the kernel whether the host's answer is its refusal of a session it no longer holds (EXEC-DIST-9). */
-    private suspend fun postLegReadingRefusal(orbital: String, leg: KernelServerLeg): Pair<Result<String>, Boolean> {{
-        val answer = api.postServerLegAnswer(orbital, leg).getOrElse {{ return Result.failure<String>(it) to false }}
-        return try {{
-            Result.success(answer.body) to (OrbitalKernel.refusalOfAnswer(answer.status, answer.body).ended != null)
-        }} catch (failure: KernelWireException) {{
-            Result.failure<String>(failure) to false
-        }}
-    }}
-
-    /**
-     * Post `leg`; when the host ended this client's session, post the mounts the kernel plans to set it up again, each answer
-     * folded, and the leg as many more times as the plan says (G-CROSS-926). The plan is the kernel's: this only carries it.
-     */
-    private suspend fun postReseeding(k: OrbitalKernel, orbital: String, leg: KernelServerLeg): Result<String> {{
-        val (first, firstEnded) = postLegReadingRefusal(orbital, leg)
-        if (!firstEnded) return first
-        val held = JsonObject(mapOf("orbital" to JsonPrimitive(orbital)))
-        val plan = try {{
-            kernelCalls.withLock {{ k.planReseed(kernelJson.encodeToString(JsonElement.serializer(), held)) }}
-        }} catch (failure: KernelWireException) {{
-            return Result.failure(failure)
-        }}
-        for (reseed in plan.legs) {{
-            val raw = api.postServerLeg(reseed.orbital, reseed.leg).getOrElse {{ return Result.failure(it) }}
-            val decoded = runCatching {{ kernelJson.decodeFromString(KernelEventResponse.serializer(), raw) }}.getOrNull()
-            if (decoded != null && (decoded.success || !reseed.foldOnlyOnSuccess)) {{
-                try {{
-                    foldResponse(kernelCalls.withLock {{ k.applyServerResponse(raw, emptyList()) }}.response)
-                }} catch (failure: KernelWireException) {{
-                    return Result.failure(failure)
-                }}
-            }}
-        }}
-        var answer = first
-        for (attempt in 0 until plan.retries.toInt()) {{
-            val (retried, ended) = postLegReadingRefusal(orbital, leg)
-            answer = retried
-            if (!ended) break
-        }}
-        return answer
-    }}
-
     companion object {{
         /** The event a renderer emits for a `navigatesTo` action or a nav item; `SlotContent` routes it to [navigate] before kernel dispatch. */
         const val NAVIGATE_EVENT = "NAVIGATE"
         /** The host's own sign-in route (`HOST_SIGN_IN_ROUTE`): no page declares it, the NavHost renders `OrbitalSignInScreen`. */
         const val HOST_SIGN_IN_ROUTE = "{host_sign_in_route}"
         private const val RESOLVED_SCHEMA_ASSET = "resolved_schema.json"
+        private const val KEPT_STORE = "orbital.kept"
+        private const val KEPT_IDENTITY = "identity"
+        private const val KEPT_LOCALE = "locale"
         private const val LANGUAGE_ASSET = "language.json"
         private const val BASE_URL = "{base_url}"
         private val INITIAL_STATES: Map<String, String> = {initial_states}

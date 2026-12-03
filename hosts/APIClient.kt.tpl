@@ -1,12 +1,12 @@
 package generated
 
-import generated.patterns.core.KernelEventSource
 import generated.patterns.core.KernelServerLeg
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.header
+import io.ktor.client.request.parameter
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.request.url
@@ -17,27 +17,13 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.Response
-import okhttp3.sse.EventSource
-import okhttp3.sse.EventSourceListener
-import okhttp3.sse.EventSources
 import java.util.concurrent.TimeUnit
-
-/**
- * `GET /api/events` push item — mirrors `orbital_core::LiveBroadcastItem`
- * byte-for-byte. `originClientId` is the dispatching client's own id; a
- * subscriber must ignore items whose `originClientId` equals its own
- * (it already realized that dispatch locally).
- */
-@Serializable
-data class LiveBroadcastItem(
-    val event: String,
-    val payload: JsonElement? = null,
-    val source: KernelEventSource? = null,
-    val originClientId: String? = null
-)
+import okio.source
 
 /** A host's answer to a posted leg: its HTTP status and raw body. */
 data class OrbitalAnswer(val status: Int, val body: String)
@@ -68,22 +54,16 @@ class OrbitalApi(baseUrl: String) {{
     /** Raw OkHttp client for the SSE subscription (`okhttp-sse` needs the
      *  underlying `OkHttpClient`, not ktor's wrapper) — `readTimeout = 0`
      *  keeps the long-lived stream connection open. */
+    private val plainClient = OkHttpClient()
+
     private val sseClient = OkHttpClient.Builder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
     /**
-     * POST the server leg a `kernel.dispatch`/`kernel.applyServerResponse`
-     * round trip produced to the canonical route. Returns the raw response
-     * body (undecoded) so the caller can both feed it straight into
-     * `kernel.applyServerResponse` and inspect `success`/`error` without a
-     * decode/re-encode round trip. `orbital` is the owning orbital the kernel
-     * reported for the dispatched trait (`KernelDispatchResult.orbital`).
+     * POST one leg the client port asked for to `/api/orbitals/{{orbital}}/events` and hand back the raw answer: its
+     * HTTP status and body, undecoded. The kernel reads it (success, refusal, ended session); this never does.
      */
-    suspend fun postServerLeg(orbital: String, request: KernelServerLeg): Result<String> =
-        postServerLegAnswer(orbital, request).map {{ it.body }}
-
-    /** [postServerLeg] with the HTTP status kept, for the kernel to read a refusal by (`OrbitalKernel.refusalOfAnswer`). */
     suspend fun postServerLegAnswer(orbital: String, request: KernelServerLeg): Result<OrbitalAnswer> {{
         return try {{
             val response = client.post {{
@@ -99,23 +79,41 @@ class OrbitalApi(baseUrl: String) {{
     }}
 
     /**
-     * Tell the host the program this client runs (`POST /api/orbitals/register`) and return its answer, which declares
-     * whether it holds the circuit state. A host with no such route (404/405) declares nothing: the answer is `{{}}`, the
-     * client keeps carrying the circuit state, and that is logged.
+     * Tell the host the program this client runs (`POST /api/orbitals/register`), streamed from the resolved program file
+     * the kernel was made from so the program never becomes a JVM string; the kernel reads the raw answer.
      */
-    suspend fun register(schemaFile: java.io.File): Result<String> {{
+    fun register(programFile: java.io.File): Result<OrbitalAnswer> {{
+        val body = object : okhttp3.RequestBody() {{
+            override fun contentType() = "application/json".toMediaType()
+            override fun writeTo(sink: okio.BufferedSink) {{
+                sink.writeUtf8("{{\"schema\":")
+                programFile.source().use {{ sink.writeAll(it) }}
+                sink.writeUtf8("}}")
+            }}
+        }}
+        val request = Request.Builder().url("$baseUrl/api/orbitals/register").post(body)
+        authToken?.let {{ request.header("Authorization", "Bearer $it") }}
+        return try {{
+            plainClient.newCall(request.build()).execute().use {{ response ->
+                Result.success(OrbitalAnswer(response.code, response.body?.string().orEmpty()))
+            }}
+        }} catch (e: java.io.IOException) {{
+            Result.failure(e)
+        }}
+    }}
+
+    /** Mint a ticket for [clientId]'s live stream (`POST /api/events/ticket`); a refusal or a lost request fails. */
+    suspend fun mintFeedTicket(clientId: String): Result<String> {{
         return try {{
             val response = client.post {{
-                url("$baseUrl/api/orbitals/register")
-                contentType(ContentType.Application.Json)
+                url("$baseUrl/api/events/ticket")
+                parameter("clientId", clientId)
                 authToken?.let {{ header("Authorization", "Bearer $it") }}
-                setBody("{{\"schema\":" + schemaFile.readText() + "}}")
             }}
-            if (response.status.value == 404 || response.status.value == 405) {{
-                android.util.Log.w("Orbital", "the host has no register route and declared no topology: its circuit state is carried on every leg")
-                Result.success("{{}}")
+            if (response.status.value !in 200..299) {{
+                Result.failure(IllegalStateException("ticket refused: ${{response.status.value}}"))
             }} else {{
-                Result.success(response.body())
+                Result.success(apiJson.decodeFromString(FeedTicket.serializer(), response.body<String>()).ticket)
             }}
         }} catch (e: Throwable) {{
             Result.failure(e)
@@ -123,62 +121,80 @@ class OrbitalApi(baseUrl: String) {{
     }}
 
     /**
-     * Subscribe to `GET /api/events`, the persistent live-broadcast channel
-     * every OTHER connected client's dispatch is fanned out on. Reconnects
-     * with exponential backoff (capped at 30s) on any close/failure; a
-     * single unparseable `data:` line is logged and skipped, never fatal.
+     * Open [clientId]'s live stream with [ticket], resuming after [since], and report each frame raw: its SSE id and
+     * data text. The client port reads, orders and reopens; this only moves bytes.
      */
-    fun openLivePush(onItem: (LiveBroadcastItem) -> Unit): LivePushSubscription {{
-        var backoffMs = 1000L
-        val subscription = LivePushSubscription()
-        lateinit var connect: () -> Unit
-        connect = connect@{{
-            if (subscription.cancelled) return@connect
-            val requestBuilder = Request.Builder().url("$baseUrl/api/events")
-            authToken?.let {{ requestBuilder.header("Authorization", "Bearer $it") }}
-            val listener = object : EventSourceListener() {{
-                override fun onOpen(eventSource: EventSource, response: Response) {{
-                    backoffMs = 1000L
-                }}
-                override fun onEvent(eventSource: EventSource, id: String?, type: String?, data: String) {{
-                    val item = runCatching {{ apiJson.decodeFromString(LiveBroadcastItem.serializer(), data) }}
-                        .getOrElse {{ e ->
-                            android.util.Log.w("Orbital", "live push: unparseable SSE data: $data", e)
-                            return
+    fun openFeed(clientId: String, ticket: String, since: String?, listener: LiveFeedListener): LiveFeedStream {{
+        val url = "$baseUrl/api/events".toHttpUrl().newBuilder()
+            .addQueryParameter("clientId", clientId)
+            .addQueryParameter("ticket", ticket)
+            .apply {{ since?.let {{ addQueryParameter("since", it) }} }}
+            .build()
+        val requestBuilder = Request.Builder().url(url)
+        authToken?.let {{ requestBuilder.header("Authorization", "Bearer $it") }}
+        val call = sseClient.newCall(requestBuilder.build())
+        val stream = LiveFeedStream(call)
+        Thread {{
+            var opened = false
+            try {{
+                call.execute().use {{ response ->
+                    if (!response.isSuccessful) {{
+                        if (!stream.cancelled) listener.closed(refused = true)
+                        return@Thread
+                    }}
+                    opened = true
+                    if (!stream.cancelled) listener.opened()
+                    val source = response.body?.source() ?: run {{
+                        if (!stream.cancelled) listener.closed(refused = false)
+                        return@Thread
+                    }}
+                    var id: String? = null
+                    var data: StringBuilder? = null
+                    while (true) {{
+                        val line = source.readUtf8Line() ?: break
+                        when {{
+                            line.isEmpty() -> {{
+                                val frame = data?.toString()
+                                if (!frame.isNullOrEmpty() && !stream.cancelled) listener.frame(id, frame)
+                                id = null
+                                data = null
+                            }}
+                            line.startsWith("id:") -> id = line.removePrefix("id:").removePrefix(" ")
+                            line.startsWith("data:") -> {{
+                                val chunk = line.removePrefix("data:").removePrefix(" ")
+                                data = data?.append('\n')?.append(chunk) ?: StringBuilder(chunk)
+                            }}
                         }}
-                    onItem(item)
+                    }}
+                    if (!stream.cancelled) listener.closed(refused = false)
                 }}
-                override fun onClosed(eventSource: EventSource) {{
-                    reconnect()
-                }}
-                override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {{
-                    android.util.Log.e("Orbital", "live push connection failed", t)
-                    reconnect()
-                }}
-                private fun reconnect() {{
-                    val delay = backoffMs
-                    backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
-                    Thread {{
-                        Thread.sleep(delay)
-                        connect()
-                    }}.start()
-                }}
+            }} catch (e: java.io.IOException) {{
+                if (stream.cancelled) return@Thread
+                android.util.Log.e("Orbital", "live feed failed", e)
+                listener.closed(refused = !opened)
             }}
-            subscription.current = EventSources.createFactory(sseClient).newEventSource(requestBuilder.build(), listener)
-        }}
-        connect()
-        return subscription
+        }}.start()
+        return stream
     }}
 }}
 
-/** A running `GET /api/events` subscription; [cancel] closes the stream and stops the reconnect loop. */
-class LivePushSubscription {{
+@Serializable
+private data class FeedTicket(val ticket: String)
+
+/** What one live stream reports; the caller posts each into the client port. */
+interface LiveFeedListener {{
+    fun opened()
+    fun frame(id: String?, data: String)
+    fun closed(refused: Boolean)
+}}
+
+/** One `/api/events` stream the client port asked for; [cancel] closes it and silences its reports. */
+class LiveFeedStream(private val call: okhttp3.Call) {{
     @Volatile var cancelled = false
         private set
-    @Volatile internal var current: EventSource? = null
 
     fun cancel() {{
         cancelled = true
-        current?.cancel()
+        call.cancel()
     }}
 }}

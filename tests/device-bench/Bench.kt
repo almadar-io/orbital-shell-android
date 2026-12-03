@@ -27,7 +27,15 @@ fun stats(samples: List<Double>): JSONObject = JSONObject()
 fun open(spec: JSONObject): Long {
     val handle = Bridge.nativeInit(spec.get("schema").toString(), "bench")
     check(handle != 0L) { "nativeInit returned 0" }
+    exchange(handle, JSONObject().put("kind", "registered").put("answer", JSONObject().put("kind", "answered").put("status", 404).put("body", "")), 0L)
     return handle
+}
+
+/** Posts one message, runs at [at], and answers the JSON array of outs the port took. */
+fun exchange(handle: Long, message: JSONObject, at: Long): String? {
+    Bridge.nativePost(handle, message.toString())
+    Bridge.nativeRun(handle, at)
+    return Bridge.nativeTake(handle)
 }
 
 fun runDispatch(id: String, spec: JSONObject): JSONObject {
@@ -39,11 +47,11 @@ fun runDispatch(id: String, spec: JSONObject): JSONObject {
         var errors = 0
         for (i in 0 until events) {
             val step = steps.getJSONObject(i % steps.length())
-            val payload = step.get("payload").toString()
+            val message = JSONObject().put("kind", "dispatch").put("trait", step.getString("trait")).put("event", step.getString("event")).put("payload", step.get("payload"))
             val start = nowMs()
-            val result = Bridge.nativeDispatch(handle, step.getString("trait"), null, step.getString("event"), payload)
+            val result = exchange(handle, message, 0L)
             latencies.add(nowMs() - start)
-            if (result == null || result.startsWith("{\"error\"")) errors += 1
+            if (result == null || result.contains("\"kind\":\"failed\"")) errors += 1
         }
         return JSONObject().put("id", id).put("kind", "dispatch").put("dispatchMs", stats(latencies)).put("errors", errors)
     } finally {
@@ -57,23 +65,19 @@ fun runFrames(id: String, spec: JSONObject, sustained: Boolean): JSONObject {
         val ticks = spec.getInt("ticks")
         val step = spec.getDouble("frameStepMs")
         val boot = spec.getJSONArray("bootTraits")
-        for (i in 0 until boot.length()) Bridge.nativeDispatch(handle, boot.getString(i), null, "INIT", null)
-        val declared = Bridge.nativeTickCount(handle)
-        check(declared == ticks) { "$id: kernel declares $declared ticks, expected $ticks" }
-        Bridge.nativeFrame(handle, 0L)
+        for (i in 0 until boot.length()) exchange(handle, JSONObject().put("kind", "dispatch").put("trait", boot.getString(i)).put("event", "INIT"), 0L)
+        exchange(handle, JSONObject().put("kind", "wake"), 0L)
         val frames = if (sustained) Int.MAX_VALUE else spec.getInt("frames")
         val kernelMs = ArrayList<Double>()
         val firstMinute = ArrayList<Double>()
         val lastMinute = ArrayList<Double>()
-        var fired = 0
         var dropped = 0
         val wallStart = nowMs()
         var i = 1
         while (i <= frames) {
             val start = nowMs()
-            val result = Bridge.nativeFrame(handle, (i * step).toLong())
+            exchange(handle, JSONObject().put("kind", "wake"), (i * step).toLong())
             val spent = nowMs() - start
-            if (i == 1 && result != null) fired = JSONObject(result).optJSONObject("fired")?.let { byOrbital -> byOrbital.keys().asSequence().sumOf { byOrbital.getJSONArray(it).length() } } ?: 0
             kernelMs.add(spent)
             if (spent > FRAME_BUDGET_MS) dropped += 1
             if (sustained) {
@@ -86,7 +90,7 @@ fun runFrames(id: String, spec: JSONObject, sustained: Boolean): JSONObject {
             }
             i += 1
         }
-        val out = JSONObject().put("id", id).put("kind", "frame").put("ticks", ticks).put("firedOnFirstFrame", fired)
+        val out = JSONObject().put("id", id).put("kind", "frame").put("ticks", ticks)
             .put("kernelFrameMs", stats(kernelMs)).put("droppedFrames", dropped).put("frameBudgetMs", FRAME_BUDGET_MS)
         if (sustained) out.put("firstMinuteP50Ms", percentile(firstMinute, 50.0)).put("lastMinuteP50Ms", percentile(lastMinute, 50.0))
         return out

@@ -55,65 +55,8 @@ object OrbitalKernelBridge {
     /** Everything the port asks of the host now: a `KernelClientOut` JSON array. */
     external fun nativeTake(handle: Long): String?
 
-    /** Dispatch one event; returns the `KernelDispatchResult` JSON envelope, or null. */
-    external fun nativeDispatch(
-        handle: Long,
-        traitName: String,
-        entityId: String?,
-        event: String,
-        payloadJson: String?
-    ): String?
-
-    /** Fold a server response into the kernel; returns the `{"applied": [...]}` JSON, or null. */
-    external fun nativeApplyServerResponse(
-        handle: Long,
-        responseJson: String,
-        alreadyDeliveredJson: String?
-    ): String?
-
-    /** Roll a trait instance back to a prior snapshot (`RuntimeOptimistic` rollback). */
-    /** Roll a trait back; returns the repaint (`KernelEventResponse` JSON) the rollback owes bound traits. */
-    external fun nativeRestore(handle: Long, traitName: String, entityId: String?, snapshotJson: String): String?
-
-
     /** The `KernelFrameDelta` JSON a painter at version [since] of the kernel's frames needs. */
     external fun nativeFramesSince(handle: Long, since: Long): String?
-
-    /** Hold the topology the host's `/register` answer (JSON) declares; `{"ok":true}` or `{"error":...}`. */
-    external fun nativeDeclareTopology(handle: Long, registerAnswerJson: String): String?
-
-    /** The `PlannedDispatch` JSON of a dispatch envelope for the declared host. */
-    external fun nativePlanDispatch(handle: Long, dispatchWireJson: String): String?
-
-    /** The mount legs the declared host is posted (`legs` or `statefulLegs`, JSON arrays). */
-    external fun nativeMountLegs(handle: Long, legsJson: String, statefulLegsJson: String): String?
-
-    /** The `ReseedPlan` JSON a `SESSION_ENDED` refusal calls for, from a `SessionHeld` JSON. */
-    external fun nativePlanReseed(handle: Long, sessionHeldJson: String): String?
-
-    /** The `RefusalWire` JSON the kernel reads a host's answer (HTTP [status] and [body]) as; needs no handle. */
-    external fun nativeRefusalOfAnswer(status: Int, body: String): String?
-
-    /** The `$FRAMES` request JSON for a host that numbered `session`'s frames past version [since]. */
-    external fun nativeResyncLeg(handle: Long, session: String, since: Long): String?
-
-    /** A leg as a host that holds the circuit state takes it. */
-    external fun nativeStatefulLeg(handle: Long, legJson: String): String?
-
-    /** Run one scheduled tick; returns the resulting `KernelEventResponse` JSON, or null. */
-    external fun nativeTick(handle: Long, traitName: String, tickName: String, entityId: String?): String?
-
-    /** Run one host frame of the native tick clock; null when no tick fired, else the `KernelFrameWire` JSON. */
-    external fun nativeFrame(handle: Long, nowMs: Long): String?
-
-    /** Stop the native tick clock (app backgrounded); ticks and their phase are kept. */
-    external fun nativeFramePause(handle: Long)
-
-    /** Restart it after [nativeFramePause]; the paused span is never counted. */
-    external fun nativeFrameResume(handle: Long)
-
-    /** How many `(trait, tick)` pairs the schema declares. */
-    external fun nativeTickCount(handle: Long): Int
 
     /** Current state name for a trait instance, or null when unset. */
     external fun nativeGetState(handle: Long, traitName: String, entityId: String?): String?
@@ -126,16 +69,6 @@ object OrbitalKernelBridge {
 
     /** Set the kernel's tracked light/dark toggle (`"light"|"dark"`). */
     external fun nativeSetThemeMode(handle: Long, mode: String)
-
-    /** Report whether a trait's rendered output is on screen, so its `[visible]` ticks run only then. */
-    external fun nativeSetTraitOnScreen(handle: Long, traitName: String, onScreen: Boolean)
-
-    /** Seed `entityType` rows (a JSON array) into the handle's in-memory entity cache. */
-    external fun nativeSeed(handle: Long, entityType: String, rowsJson: String)
-
-    /** Declare a new mount (a JSON array of trait names) before its INITs fire. */
-    external fun nativeRemount(handle: Long, traitsJson: String)
-    external fun nativeMount(handle: Long, traitsJson: String)
 
     /** Strings the library returned that were not freed yet (the JNI forwarders free every result, so this reads 0). */
     external fun nativeOutstandingStrings(): Long
@@ -224,17 +157,6 @@ sealed class KernelWireException(message: String, cause: Throwable? = null) : Ex
 @Serializable
 private data class KernelErrorWire(val error: String)
 
-@Serializable
-private data class KernelOk(val ok: Boolean)
-
-/** What one [OrbitalKernel.frame] call produced. */
-sealed class KernelFrameOutcome {
-    /** No tick was due (or none passed its guard): nothing to fold. */
-    object Idle : KernelFrameOutcome()
-    data class Fired(val frame: KernelFrameResult) : KernelFrameOutcome()
-    data class Failed(val message: String) : KernelFrameOutcome()
-}
-
 /** [OrbitalKernel.snapshot] result: every trait's current state plus the resolved `@currentTheme`. */
 data class KernelSnapshot(val states: Map<String, String>, val theme: KernelResolvedTheme?, val canvasTheme: JsonElement? = null, val motion: JsonElement? = null)
 
@@ -272,17 +194,6 @@ class OrbitalKernel private constructor(private val handle: Long) {
 
         /** Install the app's bundled language data before [createFromFile]; `null` on success, else why not. */
         fun installLanguage(bundle: String): String? = OrbitalKernelBridge.nativeInstallLanguage(bundle)
-
-        /** What a host's refused answer means: the kernel reads the HTTP [status] and [body], no client does. Needs no handle. */
-        fun refusalOfAnswer(status: Int, body: String): KernelRefusalWire {
-            val raw = OrbitalKernelBridge.nativeRefusalOfAnswer(status, body) ?: throw KernelWireException.Native("the kernel gave no answer")
-            return try {
-                kernelJson.decodeFromString(KernelRefusalWire.serializer(), raw)
-            } catch (failure: SerializationException) {
-                val native = runCatching { kernelJson.decodeFromString(KernelErrorWire.serializer(), raw).error }.getOrNull()
-                throw native?.let { KernelWireException.Native(it) } ?: KernelWireException.Decode("KernelRefusalWire", failure)
-            }
-        }
     }
 
     /** The native side's own last error, read right after a `null`/decode-failure return. */
@@ -304,69 +215,23 @@ class OrbitalKernel private constructor(private val handle: Long) {
             throw native?.let { KernelWireException.Native(it) } ?: KernelWireException.Decode(T::class.simpleName ?: "wire type", failure)
         }
 
-    fun dispatch(trait: String, entityId: String?, event: String, payloadJson: String?): KernelDispatchResult =
-        decode(answer(OrbitalKernelBridge.nativeDispatch(handle, trait, entityId, event, payloadJson)))
-
-    fun applyServerResponse(responseJson: String, alreadyDelivered: List<KernelTraitEventPair>): KernelAppliedResult {
-        val alreadyDeliveredJson: String = kernelJson.encodeToString(alreadyDelivered)
-        return decode(answer(OrbitalKernelBridge.nativeApplyServerResponse(handle, responseJson, alreadyDeliveredJson)))
+    /** Post one input into the client port; its number, which every out it causes carries. */
+    fun post(input: KernelClientIn): Long {
+        val number = OrbitalKernelBridge.nativePost(handle, kernelJson.encodeToString(KernelClientIn.serializer(), input))
+        if (number < 0) throw KernelWireException.Native(lastError.ifEmpty { "the port refused the input" })
+        return number
     }
+
+    /** Run what was posted at the monotonic [nowMs] until every job waits on an answer. */
+    fun run(nowMs: Long) {
+        OrbitalKernelBridge.nativeRun(handle, nowMs)
+    }
+
+    /** Everything the port asks of the host now, oldest first. */
+    fun take(): List<KernelClientOut> = decode(answer(OrbitalKernelBridge.nativeTake(handle)))
 
     /** The delta a painter at version [since] of this kernel's frames needs: empty when current, else a snapshot. */
     fun framesSince(since: Long): KernelFrameDelta = decode(answer(OrbitalKernelBridge.nativeFramesSince(handle, since)))
-
-    /** Hold the topology the host's register answer declares: the one every plan below is made for. */
-    fun declareTopology(registerAnswerJson: String) {
-        decode<KernelOk>(answer(OrbitalKernelBridge.nativeDeclareTopology(handle, registerAnswerJson)))
-    }
-
-    /** What [dispatch]'s result posts to the declared host. */
-    fun planDispatch(dispatch: KernelDispatchResult): KernelPlannedDispatch =
-        decode(answer(OrbitalKernelBridge.nativePlanDispatch(handle, kernelJson.encodeToString(KernelDispatchResult.serializer(), dispatch))))
-
-    /** The leg as a host that holds the circuit state takes it. */
-    fun statefulLeg(leg: KernelServerLeg): KernelServerLeg =
-        decode(answer(OrbitalKernelBridge.nativeStatefulLeg(handle, kernelJson.encodeToString(KernelServerLeg.serializer(), leg))))
-
-    /** What to post when the host refuses a leg with `SESSION_ENDED` (a `SessionHeld` JSON in). */
-    fun planReseed(sessionHeldJson: String): KernelReseedPlan =
-        decode(answer(OrbitalKernelBridge.nativePlanReseed(handle, sessionHeldJson)))
-
-    /** The `$FRAMES` request for a host that numbered [session]'s frames past version [since]. */
-    fun resyncLeg(session: String, since: Long): KernelServerLeg =
-        decode(answer(OrbitalKernelBridge.nativeResyncLeg(handle, session, since)))
-
-    fun restore(trait: String, entityId: String?, snapshot: KernelTraitSnapshot): KernelEventResponse {
-        val snapshotJson = kernelJson.encodeToString(KernelTraitSnapshot.serializer(), snapshot)
-        return decode(answer(OrbitalKernelBridge.nativeRestore(handle, trait, entityId, snapshotJson)))
-    }
-
-    fun tick(trait: String, tickName: String, entityId: String?): KernelEventResponse =
-        decode(answer(OrbitalKernelBridge.nativeTick(handle, trait, tickName, entityId)))
-
-    /** Runs one host frame of the native tick clock (`nowMs` = the host's monotonic frame time). */
-    fun frame(nowMs: Long): KernelFrameOutcome {
-        val raw = OrbitalKernelBridge.nativeFrame(handle, nowMs) ?: return KernelFrameOutcome.Idle
-        return try {
-            KernelFrameOutcome.Fired(decode<KernelFrameResult>(raw))
-        } catch (failure: KernelWireException) {
-            KernelFrameOutcome.Failed(failure.message ?: "frame failed")
-        }
-    }
-
-    /** Stops the native tick clock (app backgrounded); declared ticks and their phase are kept. */
-    fun framePause() {
-        OrbitalKernelBridge.nativeFramePause(handle)
-    }
-
-    /** Restarts it after [framePause]; the paused span is never counted, so no tick bursts. */
-    fun frameResume() {
-        OrbitalKernelBridge.nativeFrameResume(handle)
-    }
-
-    /** How many `(trait, tick)` pairs the schema declares; `0` means no frame loop is needed. */
-    val tickCount: Int
-        get() = OrbitalKernelBridge.nativeTickCount(handle)
 
     fun state(trait: String, entityId: String?): String? =
         OrbitalKernelBridge.nativeGetState(handle, trait, entityId)?.ifEmpty { null }
@@ -402,27 +267,5 @@ class OrbitalKernel private constructor(private val handle: Long) {
 
     fun setThemeMode(mode: String) {
         OrbitalKernelBridge.nativeSetThemeMode(handle, mode)
-    }
-
-    fun setTraitOnScreen(traitName: String, onScreen: Boolean) {
-        OrbitalKernelBridge.nativeSetTraitOnScreen(handle, traitName, onScreen)
-    }
-
-    fun seed(entityType: String, rowsJson: String) {
-        OrbitalKernelBridge.nativeSeed(handle, entityType, rowsJson)
-    }
-
-    /**
-     * Declares a new mount before its INITs fire (`orbital_kernel_remount`):
-     * a routed delivery reaches none of [traits] before that trait's own
-     * `INIT`. Pass exactly the traits about to be INITed.
-     */
-    fun remount(traits: Collection<String>) {
-        OrbitalKernelBridge.nativeRemount(handle, kernelJson.encodeToString(traits.toList()))
-    }
-
-    /** Adds [traits] to the current mount (`orbital_kernel_mount`) without dropping the traits already mounted. */
-    fun mount(traits: Collection<String>) {
-        OrbitalKernelBridge.nativeMount(handle, kernelJson.encodeToString(traits.toList()))
     }
 }

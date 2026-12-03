@@ -968,7 +968,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -1023,17 +1022,14 @@ fun GeneratedApp(viewModel: OrbitalViewModel = viewModel()) {{
         if (viewModel.isReady) viewModel.openInitialRoute("{1}")
     }}
 
-    // The native tick clock runs one pass per composition frame, only while the app is resumed.
+    // The kernel hears when the app is resumed and paused; its next wake, not a frame loop, runs its ticks.
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(viewModel.isReady, viewModel.hasTicks) {{
-        if (!viewModel.isReady || !viewModel.hasTicks) return@LaunchedEffect
+    LaunchedEffect(viewModel.isReady) {{
+        if (!viewModel.isReady) return@LaunchedEffect
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {{
             viewModel.frameResume()
             try {{
-                while (true) {{
-                    val nowMs = withFrameNanos {{ it / 1_000_000L }}
-                    viewModel.runFrame(nowMs)
-                }}
+                kotlinx.coroutines.awaitCancellation()
             }} finally {{
                 viewModel.framePause()
             }}
@@ -2152,20 +2148,28 @@ mod tests {
     }
 
     #[test]
-    fn the_view_model_shows_a_predicted_skeleton_only_after_the_busy_delay_and_clears_it_with_the_leg(
+    fn the_view_model_shows_a_predicted_skeleton_only_after_the_busy_delay_and_clears_it_when_the_input_settles(
     ) {
         let vm = generate_view_model_file(&awaiting_module()).content;
-        assert!(vm.contains(
-            "if (!motion.awaitingSkeleton || legs == 0 || predicted.isEmpty()) return null"
-        ));
+        assert!(vm.contains("if (!motion.awaitingSkeleton || predicted.isEmpty()) return"));
         assert!(vm.contains("delay(motion.busyDelayMs.toLong())"));
-        assert!(vm.contains(
-            "val awaitToken = beginAwaiting(plan.awaiting.flatMap { AwaitRenders.matching(it) }, plan.legs.size)"
-        ));
         assert_eq!(
-            vm.matches("endAwaitingLeg(awaitToken)").count(),
+            vm.matches(
+                "raiseAwaiting(out.input, out.awaiting.flatMap { AwaitRenders.matching(it) })"
+            )
+            .count(),
             3,
-            "every leg's outcome ends its share"
+            "a local run, a mount and what an input awaits after the register answer raise the predicted skeleton"
+        );
+        assert!(vm.contains("is KernelClientOut.Awaiting -> raiseAwaiting("));
+        assert!(
+            vm.contains("awaitingRaised[input] = awaitingRaised[input].orEmpty() + predicted"),
+            "a later `awaiting` adds to what the input raised"
+        );
+        assert_eq!(
+            vm.matches("clearAwaiting(out.input)").count(),
+            2,
+            "a done and a failed input clear it"
         );
         assert!(vm.contains("it !in order && it !in content && it !in EMBEDDED_TRAITS"));
         let app = generate_app_file(&awaiting_module()).content;
@@ -2838,22 +2842,26 @@ mod tests {
         assert!(content.contains("val tags: List<String>? = null"));
     }
 
-    /// `OrbitalApi` speaks the ONE canonical route (`ClientKernel`/
-    /// `http.rs::send_request`'s own `/api/orbitals/{orbital}/events`), never
-    /// the retired per-trait `/api/<kebab-trait>/events` path.
+    /// `OrbitalApi` speaks the ONE canonical route (`/api/orbitals/{orbital}/events`) and hands back the raw
+    /// answer; the live feed is a ticketed `/api/events` stream it only reads, never the retired live-push channel.
     #[test]
-    fn api_client_posts_canonical_orbital_route() {
+    fn api_client_posts_each_port_leg_to_its_orbital_route_and_opens_the_feed_with_a_ticket() {
         let module = OirModule::new("TestApp", "1.0.0");
         let content = generate_api_client_file(&module).content;
         assert!(content.contains("class OrbitalApi(baseUrl: String)"));
         assert!(content.contains(
-            "suspend fun postServerLeg(orbital: String, request: KernelServerLeg): Result<String>"
+            "suspend fun postServerLegAnswer(orbital: String, request: KernelServerLeg): Result<OrbitalAnswer>"
         ));
         assert!(content.contains(r#"url("$baseUrl/api/orbitals/$orbital/events")"#));
-        assert!(content.contains("fun openLivePush(onItem: (LiveBroadcastItem) -> Unit)"));
-        assert!(content.contains(r#"Request.Builder().url("$baseUrl/api/events")"#));
+        assert!(content.contains(r#"url("$baseUrl/api/events/ticket")"#));
+        assert!(content.contains(
+            "fun openFeed(clientId: String, ticket: String, since: String?, listener: LiveFeedListener): LiveFeedStream"
+        ));
+        assert!(content.contains(r#""$baseUrl/api/events".toHttpUrl()"#));
         assert!(!content.contains("/api/$path/events"));
         assert!(!content.contains("traitPaths"));
+        assert!(!content.contains("openLivePush"));
+        assert!(!content.contains("LiveBroadcastItem"));
     }
 
     #[test]
@@ -2871,24 +2879,23 @@ mod tests {
         assert!(content.contains("BASE_URL"));
     }
 
-    /// `OrbitalViewModel` owns exactly one `OrbitalKernel` handle (never a
-    /// second parallel dispatch path) and its `sendEvent` drives dispatch
-    /// through it, mirroring `ClientKernel::dispatch`'s mode circuit —
-    /// every mode posts the server leg the kernel produced (a `local`
-    /// seed only has one when its cascade reached a server-bound trait).
+    /// `OrbitalViewModel` owns exactly one `OrbitalKernel` handle and `sendEvent` posts a `dispatch` into its
+    /// client port; the host runs the port and acts on what it asks, it never calls the kernel's dispatch itself.
     #[test]
-    fn view_model_owns_kernel_handle() {
+    fn view_model_owns_one_kernel_handle_and_posts_events_into_its_client_port() {
         let module = OirModule::new("TestApp", "1.0.0");
         let content = generate_view_model_file(&module).content;
         assert!(content.contains("private var kernel: OrbitalKernel? = null"));
-        assert!(content.contains("kernelCalls.withLock { withContext(Dispatchers.Default) { k.dispatch(trait, entityId, event, payloadJson) } }"));
+        assert!(content.contains(r#"post(KernelClientIn.Dispatch(trait = trait, entityId = entityId, event = event, payload = payload), "$trait/$event")"#));
+        assert!(content.contains("k.post(input)"));
+        assert!(content.contains("k.run(android.os.SystemClock.uptimeMillis())"));
+        assert!(content.contains("k.take()"));
         assert!(
             content.contains("} catch (failure: KernelWireException) {"),
-            "a dispatch the kernel answers badly fails typed"
+            "a post the kernel refuses fails typed"
         );
-        assert!(content.contains("KernelDispatchMode.hybridClientOnly ->"));
-        assert!(content.contains("KernelDispatchMode.runtimeOptimistic ->"));
-        assert!(content.contains("KernelDispatchMode.persistedAwaited ->"));
+        assert!(!content.contains("k.dispatch("));
+        assert!(!content.contains("KernelDispatchMode"));
     }
 
     /// `resolved_schema.json` is read off the main thread (`Dispatchers.IO`)
@@ -2922,85 +2929,54 @@ mod tests {
         assert!(content.contains("withContext(Dispatchers.Main) {"));
     }
 
-    /// A dispatch that produces no server leg (a plain local `set`, or a
-    /// cascade with no server-only effect) must never call `postServerLeg` —
-    /// `sendEvent` only posts the legs the kernel plans (`plan.legs`).
+    /// A server leg is posted only when the port asks (`post`), to the orbital it names, and its raw answer goes
+    /// back as `answer`; the host plans no legs and bakes no orbital name.
     #[test]
-    fn view_model_posts_server_leg_only_when_present() {
-        let module = OirModule::new("TestApp", "1.0.0");
-        let content = generate_view_model_file(&module).content;
-        assert!(content.contains("for (planned in plan.legs) {"));
-    }
-
-    /// `hybridClientOnly` (a `local` seed) posts only the leg the kernel produced
-    /// for its cascade's server-bound traits; a `local` seed with no leg posts
-    /// nothing (the empty `serverLegs` loop).
-    #[test]
-    fn view_model_hybrid_local_posts_only_its_cascade_leg() {
-        let module = OirModule::new("TestApp", "1.0.0");
-        let content = generate_view_model_file(&module).content;
-        let start = content
-            .find("KernelDispatchMode.hybridClientOnly -> {")
-            .expect("missing hybridClientOnly arm");
-        let end = content[start..]
-            .find("KernelDispatchMode.runtimeOptimistic ->")
-            .expect("missing runtimeOptimistic arm");
-        let arm = &content[start..start + end];
-        assert!(arm.contains("for (planned in plan.legs) {"));
-        assert!(arm.contains("postServerLegAndFold(trait, planned, result.snapshot, result.seed.event)"));
-        assert!(arm.contains("posting cascade server leg for local seed"));
-    }
-
-    /// A rejected/undecodable/failed server leg restores the pre-dispatch
-    /// snapshot (`kernel.restore`) and folds the restored state back into
-    /// `_states` — `RuntimeOptimistic`'s rollback path
-    /// (`ClientKernel::dispatch`'s own restore-on-failure branches).
-    #[test]
-    fn view_model_restores_on_server_error() {
-        let module = OirModule::new("TestApp", "1.0.0");
-        let content = generate_view_model_file(&module).content;
-        assert!(content.contains("suspend fun restore(error: String) {"));
-        assert!(content.contains("k.restore(requestTrait, null, snapshot)"));
-        assert!(
-            content.contains("_states.value = _states.value + (requestTrait to snapshot.state)")
-        );
-        assert!(content.contains(
-            ".onFailure { throwable ->\n                restore(throwable.message ?: throwable.toString())"
-        ));
-    }
-
-    /// Applying a server response dedupes against `alreadyDelivered` (the
-    /// pairs `kernel.dispatch` already realized locally) — the rewrite of
-    /// the retired `emittedEvents` re-dispatch loop.
-    #[test]
-    fn view_model_applies_server_response_with_echo_dedup() {
-        let module = OirModule::new("TestApp", "1.0.0");
-        let content = generate_view_model_file(&module).content;
-        assert!(content.contains("applied.applied.forEach { pair ->"));
-        assert!(!content.contains("response.emittedEvents?.forEach"));
-        assert!(!content.contains("sendEvent(trait, ev.event, ev.payload)"));
-    }
-
-    /// `launch` per event runs dispatches concurrently on the Default pool, and the
-    /// kernel's server-leg collector is per handle: one dispatch drained another's
-    /// persist, so a `persistedAwaited` INIT reported no server leg (G-ORB-163).
-    #[test]
-    fn view_model_serializes_every_kernel_call_that_drives_a_cascade() {
+    fn server_legs_are_posted_to_the_orbital_the_port_names_and_answered_back_raw() {
         let module = OirModule::new("TestApp", "1.0.0");
         let vm = generate_view_model_file(&module).content;
-        assert!(vm.contains("private val kernelCalls = Mutex()"));
-        assert!(vm.contains(
-            "kernelCalls.withLock { withContext(Dispatchers.Default) { k.dispatch(trait, entityId, event, payloadJson) } }"
-        ));
-        assert!(vm.contains(
-            "Result.success(kernelCalls.withLock { k.applyServerResponse(raw, alreadyDelivered) })"
-        ));
-        assert!(vm.contains(
-            "foldResponse(kernelCalls.withLock { k.restore(requestTrait, null, snapshot) })"
-        ));
-        // Control: the unlocked dispatch spelling is gone.
-        assert!(!vm.contains("val result = withContext(Dispatchers.Default) { k.dispatch("));
-        assert!(!vm.contains("= k.applyServerResponse("));
+        let arm = vm
+            .find("is KernelClientOut.Post -> viewModelScope.launch {")
+            .expect("the post arm");
+        let body = &vm[arm..arm + vm[arm..].find("is KernelClientOut.Local ->").unwrap()];
+        assert!(body.contains("api.postServerLegAnswer(out.orbital, out.leg)"));
+        assert!(body.contains("post(KernelClientIn.Answer(out.ask, answer)"));
+        assert!(
+            vm.contains("onFailure = { KernelLegAnswer.Unreachable(it.message ?: it.toString()) }")
+        );
+        assert!(!vm.contains("ORBITAL_NAME"));
+        let bridge = include_str!("../renderers/compose/renderers/bridge/OrbitalKernelBridge.kt");
+        assert!(bridge.contains("typealias KernelServerLeg = KernelEventRequest"));
+    }
+
+    /// The kernel owns the circuit's legs, their order, rollbacks, echo dedup, retries and the call lock; the
+    /// host holds none of them.
+    #[test]
+    fn the_host_has_no_dispatch_plan_rollback_echo_retry_or_call_lock_mechanism_the_kernel_owns() {
+        let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
+        for gone in [
+            "kernelCalls",
+            "Mutex",
+            "KernelDispatchMode",
+            "plan.legs",
+            "plan.retries",
+            "retries",
+            "postServerLegAndFold",
+            "postOwedLegs",
+            "postReseeding",
+            "resyncFrames",
+            "restore(",
+            "applyServerResponse",
+            "emittedEvents",
+            "foldDispatch",
+            "mountedSeeds",
+            "remount",
+        ] {
+            assert!(!vm.contains(gone), "the host no longer holds {gone}");
+        }
+        assert_eq!(vm.matches("private suspend fun foldResponse(").count(), 1);
+        assert_eq!(vm.matches("effectHandlers.apply(entry.effect,").count(), 1);
+        assert!(vm.contains("is KernelClientOut.Folded -> foldResponse(out.response)"));
     }
 
     /// An unresolved `@trait.X` scalar `children` ref splices to `JsonNull`, which
@@ -3051,29 +3027,6 @@ mod tests {
         assert!(content.contains(r#"BASE_URL = "http://10.0.2.2:3030""#));
     }
 
-    /// The server-leg route addresses the orbital the kernel reports on the
-    /// dispatch wire (`result.orbital`); no orbital name is baked.
-    #[test]
-    fn server_leg_route_comes_from_the_dispatch_wire_orbital() {
-        let module = OirModule::new("TestApp", "1.0.0");
-        let vm = generate_view_model_file(&module).content;
-        assert_eq!(
-            vm.matches("postServerLegAndFold(trait, planned,")
-                .count(),
-            3,
-            "the local-seed, optimistic and persisted legs all post to the wire orbital"
-        );
-        assert!(vm.contains("postReseeding(k, orbital, leg)"));
-        // Control: no baked orbital constant survives.
-        assert!(!vm.contains("ORBITAL_NAME"));
-        let bridge = include_str!("../renderers/compose/renderers/bridge/OrbitalKernelBridge.kt");
-        assert!(bridge.contains("typealias KernelDispatchResult = KernelDispatchWire"));
-        assert!(
-            !bridge.contains("orbital = wire.orbital,"),
-            "control: the bridge no longer copies the wire field by field"
-        );
-    }
-
     /// `initAllTraits` must fire `INIT` for every `TRAITS_WITH_INIT` member once,
     /// at app mount, and await the kernel first — the per-page `initTrait`
     /// must NOT also dispatch it (a second dispatch would double-init a
@@ -3091,18 +3044,20 @@ mod tests {
         );
     }
 
-    /// The mount is declared before the first `INIT` fires (mirrors
-    /// `ClientCore::init_all_traits_blocking`), so a seed one trait's INIT
-    /// emits is held until its receiver's own INIT instead of being dropped.
+    /// The page is entered before the INIT seeds are mounted (the kernel holds a seed one trait's INIT emits until
+    /// its receiver's own INIT), so the host posts `enter` and then `mount`.
     #[test]
-    fn init_all_traits_declares_the_mount_before_any_init() {
+    fn init_all_traits_enters_the_page_before_it_mounts_the_init_seeds() {
         let module = OirModule::new("TestApp", "1.0.0");
         let content = generate_view_model_file(&module).content;
-        let remount = content
-            .find("kernel?.remount(TRAITS_WITH_INIT)")
-            .expect("initAllTraits must declare the mount");
-        let first_init = content.find(r#"sendEvent(trait, "INIT")"#).unwrap();
-        assert!(remount < first_init, "remount must precede the INIT loop");
+        let enter = content
+            .find(r#"post(KernelClientIn.Enter(mountKey = mountKey(), traits = enteredTraits.toList()), "enter")"#)
+            .expect("initAllTraits must enter the page");
+        let mount = content
+            .find(r#"post(KernelClientIn.Mount(seeds = TRAITS_WITH_INIT.map { KernelMountSeed(it, KernelLifecycleEvent.INIT) }), "mount")"#)
+            .expect("initAllTraits must mount the INIT seeds");
+        assert!(enter < mount, "enter must precede the INIT mount");
+        assert!(!content.contains(r#"sendEvent(trait, "INIT")"#));
     }
 
     /// Every `clientEffectsByTrait` entry's `effect` must be routed through the
@@ -3124,18 +3079,23 @@ mod tests {
         assert!(content.contains("trait, event, payload -> sendEvent(trait, event, payload)"));
     }
 
-    /// A transport/dispatch failure (network error, blocked cleartext,
-    /// timeout, an unready kernel, …) must never be silent: every failure
-    /// path logs via `android.util.Log.e` and surfaces through
-    /// `_notifications` — the same channel a `success: false` response uses.
+    /// A refused post and a failed input must never be silent: each logs via `android.util.Log.e` and surfaces
+    /// through `_notifications`, a failed input naming the orbital it failed on.
     #[test]
-    fn view_model_logs_and_surfaces_send_event_failures() {
+    fn view_model_logs_and_surfaces_port_failures_naming_their_orbital() {
         let module = OirModule::new("TestApp", "1.0.0");
         let content = generate_view_model_file(&module).content;
-        assert!(content.contains(r#"android.util.Log.e("Orbital", "dispatch failed: trait=$trait event=$event error=$err")"#));
-        assert!(content.contains(r#"_notifications.emit("Event failed ($trait/$event): $err")"#));
-        assert!(content.contains(".onFailure { throwable ->"));
-        assert!(content.contains(r#"android.util.Log.e("Orbital", "postServerLeg failed: trait=$requestTrait event=${leg.event}", throwable)"#));
+        assert!(content.contains(
+            r#"android.util.Log.e("Orbital", "post refused: $label: ${failure.message}")"#
+        ));
+        assert!(
+            content.contains(r#"_notifications.emit("Event failed ($label): ${failure.message}")"#)
+        );
+        assert!(content.contains(r#"val where = out.orbital?.let { " on $it" }.orEmpty()"#));
+        assert!(content
+            .contains(r#"android.util.Log.e("Orbital", "failed: $label$where: ${out.message}")"#));
+        assert!(content
+            .contains(r#"_notifications.emit("Event failed ($label$where): ${out.message}")"#));
     }
 
     /// `traitContent` indexes render-ui content by its SOURCE trait
@@ -3170,18 +3130,34 @@ mod tests {
         );
     }
 
-    /// Live-push items are fed through the kernel exactly like a local
-    /// dispatch (one fold path), and a broadcast this SAME client
-    /// originated is ignored — never re-applied to its own origin.
+    /// The live feed opens when the port asks; every report (open, frame, close) is posted raw and the port
+    /// reads, dedupes and reopens. The host has no origin filter and no direct dispatch of feed items.
     #[test]
-    fn live_push_subscriber_feeds_kernel_and_ignores_own_client_id() {
+    fn live_feed_opens_when_the_port_asks_and_every_report_is_posted_raw() {
         let module = OirModule::new("TestApp", "1.0.0");
         let content = generate_view_model_file(&module).content;
-        assert!(content.contains("api.openLivePush { item -> onLivePushItem(item) }"));
-        assert!(content.contains("private fun onLivePushItem(item: LiveBroadcastItem) {"));
-        assert!(content.contains("if (item.originClientId == clientId) return"));
-        assert!(content.contains("k.dispatch(trait, null, item.event, payloadJson)"));
-        assert!(content.contains("foldResponse(result.response)"));
+        assert!(content.contains("is KernelClientOut.OpenFeed -> openFeed(out.since)"));
+        assert!(content.contains("api.mintFeedTicket(clientId)"));
+        assert!(
+            content.contains("api.openFeed(clientId, ticket, since, object : LiveFeedListener {")
+        );
+        assert!(content.contains(r#"post(KernelClientIn.FeedOpened, "feed opened")"#));
+        assert!(content.contains("post(KernelClientIn.FeedFrame(id, data)"));
+        assert!(content.contains("post(KernelClientIn.FeedClosed(refused)"));
+        assert!(content.contains("post(KernelClientIn.FeedClosed(refused = true)"));
+        let close = content
+            .find("is KernelClientOut.CloseFeed -> {")
+            .expect("the port can close the feed");
+        assert!(content[close..].contains("feedStream?.cancel()"));
+        for gone in [
+            "openLivePush",
+            "onLivePushItem",
+            "originClientId",
+            "LiveBroadcastItem",
+            "k.dispatch(",
+        ] {
+            assert!(!content.contains(gone), "the host no longer holds {gone}");
+        }
     }
 
     /// The theme comes from the kernel's own snapshot (`OrbitalKernel
@@ -4084,15 +4060,18 @@ mod tests {
     }
 
     #[test]
-    fn native_sign_in_adopts_the_stored_session_before_the_live_push_and_the_first_init() {
+    fn native_sign_in_adopts_the_stored_session_before_feed_start_and_the_first_enter() {
         let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
         let adopt = vm
             .find("            adoptStoredSession()")
             .expect("session never adopted");
-        let live = vm.find("            openLivePush()").unwrap();
+        let feed = vm
+            .find(r#"            post(KernelClientIn.FeedStart, "feed start")"#)
+            .expect("the feed never starts");
         let ready = vm.find("kernelReady.complete(Unit)").unwrap();
+        let enter = vm.find("post(KernelClientIn.Enter(").unwrap();
         assert!(
-            adopt < live && live < ready,
+            adopt < feed && feed < ready && ready < enter,
             "signed requests need the session first"
         );
         assert!(vm.contains("KeystoreSessionStore(application)"));
@@ -4101,12 +4080,22 @@ mod tests {
     }
 
     #[test]
-    fn native_sign_in_identity_change_reconnects_live_push_and_reinits_only_after_ready() {
+    fn native_sign_in_identity_change_restarts_the_feed_and_re_enters_under_a_new_mount_key_only_after_ready(
+    ) {
         let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
         let apply = vm.find("private fun applySession").unwrap();
         let body = &vm[apply..];
         assert!(body.contains("if (!identityChanged || !isReady) return"));
-        assert!(body.find("openLivePush()").unwrap() < body.find("initAllTraits()").unwrap());
+        let stop = body
+            .find(r#"post(KernelClientIn.FeedStop, "feed stop")"#)
+            .unwrap();
+        let start = body
+            .find(r#"post(KernelClientIn.FeedStart, "feed start")"#)
+            .unwrap();
+        let generation = body.find("mountGeneration += 1").unwrap();
+        let init = body.find("initAllTraits()").unwrap();
+        assert!(stop < start && start < generation && generation < init);
+        assert!(vm.contains(r#"private fun mountKey() = "app#$mountGeneration""#));
     }
 
     #[test]
@@ -4149,16 +4138,23 @@ mod tests {
     }
 
     #[test]
-    fn native_sign_in_live_push_is_cancellable_and_reads_the_current_token_per_connect() {
+    fn native_sign_in_feed_stream_is_cancellable_and_reads_the_current_token_per_open() {
         let api = generate_api_client_file(&OirModule::new("TestApp", "1.0.0")).content;
-        assert!(api.contains(
-            "fun openLivePush(onItem: (LiveBroadcastItem) -> Unit): LivePushSubscription"
-        ));
-        assert!(api.contains("if (subscription.cancelled) return@connect"));
-        let connect = api.find("connect = connect@{").unwrap();
+        assert!(api.contains("class LiveFeedStream(private val call: okhttp3.Call)"));
+        assert!(api.contains("cancelled = true\n        call.cancel()"));
+        assert!(api.contains("if (!stream.cancelled) listener.opened()"));
+        let open = api.find("fun openFeed(").unwrap();
         assert!(
-            api[connect..].contains("authToken?.let { requestBuilder.header("),
-            "token must be read inside connect"
+            api[open..].contains(
+                r#"authToken?.let { requestBuilder.header("Authorization", "Bearer $it") }"#
+            ),
+            "token must be read inside openFeed"
+        );
+        let ticket = api.find("suspend fun mintFeedTicket(").unwrap();
+        assert!(
+            api[ticket..open]
+                .contains(r#"authToken?.let { header("Authorization", "Bearer $it") }"#),
+            "the ticket request is signed with the current token too"
         );
     }
 
@@ -4232,7 +4228,9 @@ mod tests {
         assert!(vm.contains(r#"TRAITS_WITH_INIT: Set<String> = setOf("HomeView")"#));
         assert!(vm.contains(r#"GATED_PAGE_TRAITS: Map<String, List<String>> = mapOf("/account" to listOf("AccountView"))"#));
         assert!(vm.contains("fun mountGatedPage(path: String, viewer: String)"));
-        assert!(vm.contains("kernel?.mount(pending)"));
+        assert!(vm.contains(r#"post(KernelClientIn.Enter(mountKey = mountKey(), traits = enteredTraits.toList()), "enter $path")"#));
+        assert!(vm.contains(r#"post(KernelClientIn.Mount(seeds = pending.map { KernelMountSeed(it, KernelLifecycleEvent.INIT) }), "mount $path")"#));
+        assert!(vm.contains("gatedInitViewer[it] != viewer"));
         let app = generate_app_file(&module).content;
         assert!(
             app.contains("LaunchedEffect(path, viewer) { viewModel.mountGatedPage(path, viewer) }")
@@ -4348,78 +4346,6 @@ mod tests {
         let vm = generate_view_model_file(&module).content;
         assert!(vm.contains(r#"BASE_URL = "http://10.0.2.2:3030""#));
         assert!(!vm.contains("ORBITAL_NAME"));
-    }
-
-    /// A fold can owe the host legs of its own (a refetch after a persist's success): the view model posts and folds
-    /// them in order, queued behind each other, and a failed owed leg is surfaced without restoring the confirmed leg.
-    #[test]
-    fn view_model_posts_the_follow_on_legs_a_fold_owes() {
-        let module = OirModule::new("TestApp", "1.0.0");
-        let vm = generate_view_model_file(&module).content;
-        let start = vm.find("private suspend fun postServerLegAndFold").unwrap();
-        let end = vm[start..]
-            .find("private suspend fun postOwedLegs")
-            .unwrap();
-        assert!(vm[start..start + end].contains("postOwedLegs(applied.serverLegs, requestTrait)"));
-        let owed_start = vm.find("private suspend fun postOwedLegs").unwrap();
-        let owed_end = vm[owed_start..]
-            .find("private suspend fun resyncFrames")
-            .unwrap();
-        let owed = &vm[owed_start..owed_start + owed_end];
-        assert!(owed.contains("queue.addAll(applied.serverLegs)"));
-        assert!(owed.contains("queue.removeFirst()"));
-        assert!(!owed.contains("restore("));
-        let bridge = include_str!("../renderers/compose/renderers/bridge/OrbitalKernelBridge.kt");
-        assert!(bridge.contains("typealias KernelAppliedResult = KernelAppliedWire"));
-    }
-
-    #[test]
-    fn every_server_leg_failure_branch_restores() {
-        let module = OirModule::new("TestApp", "1.0.0");
-        let vm = generate_view_model_file(&module).content;
-        let start = vm.find("private suspend fun postServerLegAndFold").unwrap();
-        let end = vm[start..].find("companion object").unwrap();
-        let body = &vm[start..start + end];
-        assert!(body.contains(
-            ".onFailure { throwable ->\n                restore(throwable.message ?: throwable.toString())"
-        ));
-        assert!(body.contains("restore(message)"));
-        assert!(
-            body.contains("Result.success(kernelCalls.withLock { k.applyServerResponse(raw, alreadyDelivered) })"),
-            "an apply the kernel refuses must be handled:\n{body}"
-        );
-        assert!(body.contains("restore(reason)"));
-    }
-
-    #[test]
-    fn applied_server_response_folds_through_the_dispatch_fold() {
-        let module = OirModule::new("TestApp", "1.0.0");
-        let vm = generate_view_model_file(&module).content;
-        assert!(vm.contains("foldResponse(result.response)"));
-        assert!(vm.contains("foldResponse(applied.response)"));
-        assert_eq!(vm.matches("private suspend fun foldResponse(").count(), 1);
-        assert_eq!(vm.matches("effectHandlers.apply(entry.effect,").count(), 1);
-        let rejected = vm.find("val message = decoded?.error").unwrap();
-        let branch_end = rejected + vm[rejected..].find("private suspend fun").unwrap();
-        assert!(!vm[rejected..branch_end].contains("foldResponse(applied.response)"));
-        let resync = vm.find("private suspend fun resyncFrames(").unwrap();
-        assert!(
-            vm[resync..].contains("k.applyServerResponse(raw, emptyList()) }.response)"),
-            "control: the resync fold applies the snapshot"
-        );
-    }
-
-    #[test]
-    fn server_leg_success_branch_never_restores() {
-        let module = OirModule::new("TestApp", "1.0.0");
-        let vm = generate_view_model_file(&module).content;
-        let fold = vm
-            .find("applied.applied.forEach")
-            .expect("success fold missing");
-        let outer_else = vm[fold..].find("}\n                } else {").unwrap();
-        assert!(!vm[fold..fold + outer_else].contains("restore("));
-        let rejected = vm.find("val message = decoded?.error").unwrap();
-        assert!(vm[rejected..].contains("restore(message)"));
     }
 
     #[test]
@@ -4764,66 +4690,86 @@ mod tests {
         );
     }
 
-    /// G-ORB-174: a composition-frame loop drives the kernel's tick clock; its output folds
-    /// through the dispatch fold (`foldDispatch`) a tapped event also uses.
+    /// The kernel's wake runs its ticks through the port: the host has no frame loop, tick clock or tick gate, and
+    /// the bridge wraps only the port (`post`/`run`/`take`), none of the retired per-call wrappers.
     #[test]
-    fn frame_loop_calls_the_kernel_frame_api_and_folds_through_the_dispatch_fold() {
-        let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
-        assert!(vm.contains("k.frame(nowMs)"));
-        let fold = vm.find("private suspend fun foldFrame(").unwrap();
-        let body = &vm[fold..fold + vm[fold..].find("\n    }\n").unwrap()];
-        assert!(body.contains("foldResponse(frame.response)"));
-        assert!(body.contains("foldDispatch(it.trait, it.dispatch)"));
-        assert_eq!(
-            vm.matches("private suspend fun foldDispatch(").count(),
-            1,
-            "one dispatch fold"
-        );
-        let send = vm.find("fun sendEvent(").unwrap();
-        let send_body = &vm[send..send + vm[send..].find("\n    }\n").unwrap()];
-        assert!(
-            send_body.contains("foldDispatch(trait, result)"),
-            "a tap folds through the same function"
-        );
-        assert_eq!(vm.matches("private suspend fun foldResponse(").count(), 1);
-    }
-
-    #[test]
-    fn frame_loop_runs_only_with_ticks_in_the_resumed_state_and_pauses_in_finally() {
+    fn the_host_has_no_frame_loop_or_tick_clock_the_kernels_wake_runs_ticks() {
         let module = OirModule::new("TestApp", "1.0.0");
         let vm = generate_view_model_file(&module).content;
-        assert!(vm.contains("hasTicks = created.tickCount > 0"));
+        for gone in [
+            "runFrame",
+            "foldFrame",
+            "hasTicks",
+            "tickCount",
+            "k.frame(nowMs)",
+        ] {
+            assert!(!vm.contains(gone), "the view model no longer holds {gone}");
+        }
         let app = generate_app_file(&module).content;
-        let gate = app
-            .find("if (!viewModel.isReady || !viewModel.hasTicks) return@LaunchedEffect")
-            .unwrap();
-        let repeat = app
-            .find("repeatOnLifecycle(Lifecycle.State.RESUMED)")
-            .unwrap();
-        let resume = app.find("viewModel.frameResume()").unwrap();
-        let frames = app.find("withFrameNanos { it / 1_000_000L }").unwrap();
-        let run = app.find("viewModel.runFrame(nowMs)").unwrap();
-        let pause = app.find("viewModel.framePause()").unwrap();
-        assert!(gate < repeat && repeat < resume && resume < frames && frames < run && run < pause);
-        let finally = app.find("} finally {").unwrap();
-        assert!(
-            finally < pause,
-            "the pause runs when the lifecycle leaves RESUMED or the effect cancels"
-        );
+        for gone in [
+            "viewModel.runFrame(nowMs)",
+            "viewModel.hasTicks",
+            "withFrameNanos { it / 1_000_000L }",
+        ] {
+            assert!(!app.contains(gone), "the app no longer holds {gone}");
+        }
+        assert!(vm.contains("is KernelClientOut.NextWake ->"));
+        assert!(vm.contains(r#"post(KernelClientIn.Wake, "wake")"#));
+        let bridge = include_str!("../renderers/compose/renderers/bridge/OrbitalKernelBridge.kt");
+        for wrapper in [
+            "fun post(input: KernelClientIn): Long",
+            "fun run(nowMs: Long)",
+            "fun take(): List<KernelClientOut>",
+        ] {
+            assert!(bridge.contains(wrapper), "{wrapper}");
+        }
+        for gone in [
+            "fun frame(nowMs",
+            "fun framePause",
+            "fun frameResume",
+            "fun setTraitOnScreen",
+            "fun dispatch(",
+            "fun applyServerResponse(",
+            "fun restore(",
+            "fun remount(",
+            "fun mount(",
+            "tickCount:",
+        ] {
+            assert!(!bridge.contains(gone), "the bridge no longer wraps {gone}");
+        }
     }
 
     #[test]
-    fn kernel_bridge_wraps_the_frame_api() {
-        let bridge = include_str!("../renderers/compose/renderers/bridge/OrbitalKernelBridge.kt");
-        for sym in [
-            "nativeFrame",
-            "nativeFramePause",
-            "nativeFrameResume",
-            "nativeTickCount",
-        ] {
-            assert!(bridge.contains(&format!("external fun {sym}(")), "{sym}");
-        }
-        assert!(bridge.contains("fun frame(nowMs: Long): KernelFrameOutcome"));
+    fn the_lifecycle_effect_gates_only_on_readiness_and_awaits_cancellation_between_resume_and_pause(
+    ) {
+        let module = OirModule::new("TestApp", "1.0.0");
+        let app = generate_app_file(&module).content;
+        let gate = app
+            .find("if (!viewModel.isReady) return@LaunchedEffect")
+            .unwrap();
+        let repeat = app
+            .find(
+                "repeatOnLifecycle(Lifecycle.State.RESUMED) {\n            viewModel.frameResume()",
+            )
+            .unwrap();
+        let resume = app.find("viewModel.frameResume()").unwrap();
+        let wait = app.find("kotlinx.coroutines.awaitCancellation()").unwrap();
+        let finally = wait + app[wait..].find("} finally {").unwrap();
+        let pause = app.find("viewModel.framePause()").unwrap();
+        assert!(
+            gate < repeat && repeat < resume && resume < wait && wait < finally && finally < pause,
+            "the pause runs when the lifecycle leaves RESUMED or the effect cancels"
+        );
+        let vm = generate_view_model_file(&module).content;
+        let pause_fn = vm.find("fun framePause()").unwrap();
+        let resume_fn = vm.find("fun frameResume()").unwrap();
+        assert!(vm[pause_fn..resume_fn].contains(r#"post(KernelClientIn.Pause, "pause")"#));
+        assert!(vm[pause_fn..resume_fn]
+            .contains(r#"post(KernelClientIn.Presence(away = true), "away")"#));
+        assert!(vm[resume_fn..].contains(r#"post(KernelClientIn.Resume, "resume")"#));
+        assert!(
+            vm[resume_fn..].contains(r#"post(KernelClientIn.Presence(away = false), "present")"#)
+        );
     }
 
     #[test]
@@ -4834,7 +4780,10 @@ mod tests {
         assert!(app.contains("viewModel.setTraitOnScreen(name, true)"));
         assert!(app.contains("onDispose { viewModel.setTraitOnScreen(name, false) }"));
         let vm = generate_view_model_file(&module).content;
-        assert!(vm.contains("kernel?.setTraitOnScreen(traitName, onScreen)"));
+        assert!(vm.contains(
+            r#"post(KernelClientIn.OnScreen(traitName, onScreen), "$traitName on screen $onScreen")"#
+        ));
+        assert!(!vm.contains("kernel?.setTraitOnScreen"));
     }
 
     #[test]

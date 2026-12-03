@@ -22,9 +22,9 @@ object OrbitalKernelBridge {
     init { System.loadLibrary("orbital_ffi") }
     external fun nativeInit(resolvedSchemaJson: String, clientId: String): Long
     external fun nativeDestroy(handle: Long)
-    external fun nativeDispatch(handle: Long, traitName: String, entityId: String?, event: String, payloadJson: String?): String?
-    external fun nativeFrame(handle: Long, nowMs: Long): String?
-    external fun nativeTickCount(handle: Long): Int
+    external fun nativePost(handle: Long, messageJson: String): Long
+    external fun nativeRun(handle: Long, nowMs: Long)
+    external fun nativeTake(handle: Long): String?
     external fun nativeOutstandingStrings(): Long
 }
 K
