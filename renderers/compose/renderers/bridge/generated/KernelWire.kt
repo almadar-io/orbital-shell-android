@@ -145,11 +145,17 @@ sealed class KernelClientOut {
     @SerialName("local")
     data class Local(val input: Long, val responses: List<KernelEventResponse>, val awaiting: List<KernelAwaitingTrait>) : KernelClientOut()
     @Serializable
+    @SerialName("mounted")
+    data class Mounted(val input: Long, val seeds: List<KernelMountedSeed>, val awaiting: List<KernelAwaitingTrait>) : KernelClientOut()
+    @Serializable
+    @SerialName("folded")
+    data class Folded(val input: Long, val response: KernelEventResponse) : KernelClientOut()
+    @Serializable
     @SerialName("done")
-    data class Done(val input: Long, val responses: List<KernelEventResponse>) : KernelClientOut()
+    data class Done(val input: Long, val responses: List<KernelEventResponse>, val rejections: List<KernelTransitionRejection>) : KernelClientOut()
     @Serializable
     @SerialName("failed")
-    data class Failed(val input: Long, val message: String) : KernelClientOut()
+    data class Failed(val input: Long, val orbital: String? = null, val message: String) : KernelClientOut()
     @Serializable
     @SerialName("nextWake")
     data class NextWake(val inMs: Long? = null) : KernelClientOut()
@@ -374,6 +380,14 @@ enum class KernelLifecycleEvent {
 data class KernelMountSeed(
     val trait: String,
     val event: KernelLifecycleEvent
+)
+
+@Serializable
+data class KernelMountedSeed(
+    val trait: String,
+    val event: String,
+    val mode: KernelDispatchMode,
+    val response: KernelEventResponse
 )
 
 @Serializable
