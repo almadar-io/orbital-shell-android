@@ -94,6 +94,9 @@ sealed class KernelClientIn {
     @SerialName("dispatch")
     data class Dispatch(val trait: String, val entityId: String? = null, val event: String, val payload: JsonElement? = null) : KernelClientIn()
     @Serializable
+    @SerialName("dispatchHeld")
+    data class DispatchHeld(val trait: String, val entityId: String? = null, val event: String, val held: Long) : KernelClientIn()
+    @Serializable
     @SerialName("mount")
     data class Mount(val route: String? = null, val crumb: String? = null, val seeds: List<KernelMountSeed>, val payload: JsonElement? = null) : KernelClientIn()
     @Serializable
@@ -120,6 +123,15 @@ sealed class KernelClientIn {
     @Serializable
     @SerialName("presence")
     data class Presence(val away: Boolean) : KernelClientIn()
+    @Serializable
+    @SerialName("enter")
+    data class Enter(val route: String? = null, val mountKey: String, val traits: List<String>) : KernelClientIn()
+    @Serializable
+    @SerialName("leave")
+    data class Leave(val mountKey: String? = null) : KernelClientIn()
+    @Serializable
+    @SerialName("kept")
+    data class Kept(val identity: KernelFrameIdentity? = null, val locale: String? = null) : KernelClientIn()
     @Serializable
     @SerialName("pause")
     object Pause : KernelClientIn()
@@ -148,6 +160,9 @@ sealed class KernelClientOut {
     @SerialName("mounted")
     data class Mounted(val input: Long, val seeds: List<KernelMountedSeed>, val awaiting: List<KernelAwaitingTrait>) : KernelClientOut()
     @Serializable
+    @SerialName("entered")
+    data class Entered(val input: Long, val seeds: List<KernelMountSeed>, val left: List<String>) : KernelClientOut()
+    @Serializable
     @SerialName("folded")
     data class Folded(val input: Long, val response: KernelEventResponse) : KernelClientOut()
     @Serializable
@@ -165,6 +180,12 @@ sealed class KernelClientOut {
     @Serializable
     @SerialName("closeFeed")
     object CloseFeed : KernelClientOut()
+    @Serializable
+    @SerialName("keepIdentity")
+    data class KeepIdentity(val identity: KernelFrameIdentity? = null) : KernelClientOut()
+    @Serializable
+    @SerialName("keepLocale")
+    data class KeepLocale(val locale: String? = null) : KernelClientOut()
 }
 
 @Serializable
