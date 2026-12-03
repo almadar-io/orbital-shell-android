@@ -32,6 +32,7 @@ import generated.patterns.core.OrbitalKernel
 import generated.patterns.core.OrbitalSessionBinding
 import generated.patterns.core.ThemeTokensJson
 import generated.patterns.core.orbitalAuthConfig
+import generated.patterns.core.orbitalAppOrigin
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -858,7 +859,7 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun postLegReadingRefusal(orbital: String, leg: KernelServerLeg): Pair<Result<String>, Boolean> {{
         val answer = api.postServerLegAnswer(orbital, leg).getOrElse {{ return Result.failure<String>(it) to false }}
         return try {{
-            Result.success(answer.body) to OrbitalKernel.refusalOfAnswer(answer.status, answer.body).ended != null
+            Result.success(answer.body) to (OrbitalKernel.refusalOfAnswer(answer.status, answer.body).ended != null)
         }} catch (failure: KernelWireException) {{
             Result.failure<String>(failure) to false
         }}
