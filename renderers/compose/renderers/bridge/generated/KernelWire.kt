@@ -120,6 +120,15 @@ sealed class KernelClientIn {
     @Serializable
     @SerialName("presence")
     data class Presence(val away: Boolean) : KernelClientIn()
+    @Serializable
+    @SerialName("pause")
+    object Pause : KernelClientIn()
+    @Serializable
+    @SerialName("resume")
+    object Resume : KernelClientIn()
+    @Serializable
+    @SerialName("onScreen")
+    data class OnScreen(val trait: String, val onScreen: Boolean) : KernelClientIn()
 }
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -128,7 +137,7 @@ sealed class KernelClientIn {
 sealed class KernelClientOut {
     @Serializable
     @SerialName("register")
-    data class Register(val program: JsonElement) : KernelClientOut()
+    object Register : KernelClientOut()
     @Serializable
     @SerialName("post")
     data class Post(val ask: Long, val orbital: String, val leg: KernelEventRequest) : KernelClientOut()
