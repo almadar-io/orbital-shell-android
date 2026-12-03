@@ -3,6 +3,7 @@
 
 package generated.patterns.core
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
@@ -11,6 +12,7 @@ import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonClassDiscriminator
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonEncoder
@@ -80,6 +82,51 @@ data class KernelClientEffectByTrait(
     val callsitePayload: JsonElement? = null,
     val repaint: KernelRepaintReason? = null
 )
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("kind")
+sealed class KernelClientIn {
+    @Serializable
+    @SerialName("registered")
+    data class Registered(val answer: KernelLegAnswer) : KernelClientIn()
+    @Serializable
+    @SerialName("dispatch")
+    data class Dispatch(val trait: String, val entityId: String? = null, val event: String, val payload: JsonElement? = null) : KernelClientIn()
+    @Serializable
+    @SerialName("mount")
+    data class Mount(val route: String? = null, val crumb: String? = null, val seeds: List<KernelMountSeed>, val payload: JsonElement? = null) : KernelClientIn()
+    @Serializable
+    @SerialName("answer")
+    data class Answer(val ask: Long, val answer: KernelLegAnswer) : KernelClientIn()
+    @Serializable
+    @SerialName("wake")
+    object Wake : KernelClientIn()
+}
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("kind")
+sealed class KernelClientOut {
+    @Serializable
+    @SerialName("register")
+    data class Register(val program: JsonElement) : KernelClientOut()
+    @Serializable
+    @SerialName("post")
+    data class Post(val ask: Long, val orbital: String, val leg: KernelEventRequest) : KernelClientOut()
+    @Serializable
+    @SerialName("local")
+    data class Local(val input: Long, val responses: List<KernelEventResponse>, val awaiting: List<KernelAwaitingTrait>) : KernelClientOut()
+    @Serializable
+    @SerialName("done")
+    data class Done(val input: Long, val responses: List<KernelEventResponse>) : KernelClientOut()
+    @Serializable
+    @SerialName("failed")
+    data class Failed(val input: Long, val message: String) : KernelClientOut()
+    @Serializable
+    @SerialName("nextWake")
+    data class NextWake(val inMs: Long? = null) : KernelClientOut()
+}
 
 @Serializable
 data class KernelDeliveryRecord(
@@ -264,6 +311,18 @@ data class KernelHopObservation(
     val entityBefore: JsonElement,
     val entityAfter: JsonElement
 )
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("kind")
+sealed class KernelLegAnswer {
+    @Serializable
+    @SerialName("answered")
+    data class Answered(val status: Int, val body: String) : KernelLegAnswer()
+    @Serializable
+    @SerialName("unreachable")
+    data class Unreachable(val message: String) : KernelLegAnswer()
+}
 
 @Serializable
 enum class KernelLegResidence {
