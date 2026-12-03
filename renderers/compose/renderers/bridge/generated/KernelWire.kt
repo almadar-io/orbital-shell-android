@@ -3,6 +3,7 @@
 
 package generated.patterns.core
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerialName
@@ -11,6 +12,7 @@ import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonClassDiscriminator
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonEncoder
@@ -43,7 +45,8 @@ data class KernelAppliedWire(
     val response: KernelEventResponse,
     val hostPaints: List<KernelClientEffectByTrait>,
     val serverLegs: List<KernelRoutedLeg>,
-    val resync: KernelFramesResync? = null
+    val resync: KernelFramesResync? = null,
+    val surfaced: List<KernelTransitionRejection>
 )
 
 @Serializable
@@ -80,6 +83,111 @@ data class KernelClientEffectByTrait(
     val repaint: KernelRepaintReason? = null
 )
 
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("kind")
+sealed class KernelClientIn {
+    @Serializable
+    @SerialName("registered")
+    data class Registered(val answer: KernelLegAnswer) : KernelClientIn()
+    @Serializable
+    @SerialName("dispatch")
+    data class Dispatch(val trait: String, val entityId: String? = null, val event: String, val payload: JsonElement? = null) : KernelClientIn()
+    @Serializable
+    @SerialName("dispatchHeld")
+    data class DispatchHeld(val trait: String, val entityId: String? = null, val event: String, val held: Long) : KernelClientIn()
+    @Serializable
+    @SerialName("mount")
+    data class Mount(val route: String? = null, val crumb: String? = null, val seeds: List<KernelMountSeed>, val payload: JsonElement? = null) : KernelClientIn()
+    @Serializable
+    @SerialName("answer")
+    data class Answer(val ask: Long, val answer: KernelLegAnswer) : KernelClientIn()
+    @Serializable
+    @SerialName("wake")
+    object Wake : KernelClientIn()
+    @Serializable
+    @SerialName("feedStart")
+    object FeedStart : KernelClientIn()
+    @Serializable
+    @SerialName("feedStop")
+    object FeedStop : KernelClientIn()
+    @Serializable
+    @SerialName("feedOpened")
+    object FeedOpened : KernelClientIn()
+    @Serializable
+    @SerialName("feedClosed")
+    data class FeedClosed(val refused: Boolean) : KernelClientIn()
+    @Serializable
+    @SerialName("feedFrame")
+    data class FeedFrame(val id: String? = null, val data: String) : KernelClientIn()
+    @Serializable
+    @SerialName("presence")
+    data class Presence(val away: Boolean) : KernelClientIn()
+    @Serializable
+    @SerialName("enter")
+    data class Enter(val route: String? = null, val mountKey: String, val traits: List<String>) : KernelClientIn()
+    @Serializable
+    @SerialName("leave")
+    data class Leave(val mountKey: String? = null) : KernelClientIn()
+    @Serializable
+    @SerialName("kept")
+    data class Kept(val identity: KernelFrameIdentity? = null, val locale: String? = null) : KernelClientIn()
+    @Serializable
+    @SerialName("pause")
+    object Pause : KernelClientIn()
+    @Serializable
+    @SerialName("resume")
+    object Resume : KernelClientIn()
+    @Serializable
+    @SerialName("onScreen")
+    data class OnScreen(val trait: String, val onScreen: Boolean) : KernelClientIn()
+}
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("kind")
+sealed class KernelClientOut {
+    @Serializable
+    @SerialName("register")
+    object Register : KernelClientOut()
+    @Serializable
+    @SerialName("post")
+    data class Post(val ask: Long, val orbital: String, val leg: KernelEventRequest) : KernelClientOut()
+    @Serializable
+    @SerialName("local")
+    data class Local(val input: Long, val responses: List<KernelEventResponse>, val awaiting: List<KernelAwaitingTrait>) : KernelClientOut()
+    @Serializable
+    @SerialName("mounted")
+    data class Mounted(val input: Long, val seeds: List<KernelMountedSeed>, val awaiting: List<KernelAwaitingTrait>) : KernelClientOut()
+    @Serializable
+    @SerialName("entered")
+    data class Entered(val input: Long, val seeds: List<KernelMountSeed>, val left: List<String>) : KernelClientOut()
+    @Serializable
+    @SerialName("folded")
+    data class Folded(val input: Long, val response: KernelEventResponse) : KernelClientOut()
+    @Serializable
+    @SerialName("done")
+    data class Done(val input: Long, val responses: List<KernelEventResponse>, val rejections: List<KernelTransitionRejection>) : KernelClientOut()
+    @Serializable
+    @SerialName("failed")
+    data class Failed(val input: Long, val orbital: String? = null, val message: String) : KernelClientOut()
+    @Serializable
+    @SerialName("nextWake")
+    data class NextWake(val inMs: Long? = null) : KernelClientOut()
+    @Serializable
+    @SerialName("openFeed")
+    data class OpenFeed(val since: String? = null) : KernelClientOut()
+    @Serializable
+    @SerialName("closeFeed")
+    object CloseFeed : KernelClientOut()
+    @Serializable
+    @SerialName("keepIdentity")
+    data class KeepIdentity(val identity: KernelFrameIdentity? = null) : KernelClientOut()
+    @Serializable
+    @SerialName("keepLocale")
+    data class KeepLocale(val locale: String? = null) : KernelClientOut()
+}
+
 @Serializable
 data class KernelDeliveryRecord(
     val event: String,
@@ -111,8 +219,7 @@ data class KernelDispatchWire(
     val snapshot: KernelTraitSnapshot? = null,
     val alreadyDelivered: List<KernelTupleStringString>,
     val awaiting: List<KernelAwaitingTrait>,
-    val statefulLeg: KernelStatefulLegWire? = null,
-    val foldSeeded: List<String>
+    val statefulLeg: KernelStatefulLegWire? = null
 )
 
 @Serializable
@@ -145,7 +252,9 @@ data class KernelEventRequest(
     val crumb: String? = null,
     val residence: KernelLegResidence? = null,
     val framesSince: Long? = null,
-    val heldPayload: Long? = null
+    val framesProtocol: Int? = null,
+    val heldPayload: Long? = null,
+    val askedUnder: Long? = null
 )
 
 @Serializable
@@ -175,6 +284,7 @@ data class KernelFiredTick(
 @Serializable
 data class KernelFrameDelta(
     val session: String? = null,
+    val epoch: KernelFrameEpoch? = null,
     val from: Long,
     val to: Long,
     val ops: List<JsonElement>,
@@ -202,6 +312,12 @@ object KernelFrameDispatchSerializer : KSerializer<KernelFrameDispatch> {
         throw SerializationException("KernelFrameDispatch is read from the kernel, never written")
     }
 }
+
+@Serializable
+data class KernelFrameEpoch(
+    val boot: Long,
+    val life: Long
+)
 
 @Serializable
 data class KernelFrameIdentity(
@@ -256,6 +372,18 @@ data class KernelHopObservation(
     val entityAfter: JsonElement
 )
 
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("kind")
+sealed class KernelLegAnswer {
+    @Serializable
+    @SerialName("answered")
+    data class Answered(val status: Int, val body: String) : KernelLegAnswer()
+    @Serializable
+    @SerialName("unreachable")
+    data class Unreachable(val message: String) : KernelLegAnswer()
+}
+
 @Serializable
 enum class KernelLegResidence {
     @SerialName("browser") browser,
@@ -276,9 +404,50 @@ data class KernelMountSeed(
 )
 
 @Serializable
+data class KernelMountedSeed(
+    val trait: String,
+    val event: String,
+    val mode: KernelDispatchMode,
+    val response: KernelEventResponse
+)
+
+@Serializable
+data class KernelPlannedDispatch(
+    val legs: List<KernelPlannedLeg>,
+    val awaiting: List<KernelAwaitingTrait>,
+    val layer: Long? = null
+)
+
+@Serializable
+data class KernelPlannedLeg(
+    val orbital: String,
+    val leg: KernelEventRequest,
+    val keepsState: Boolean,
+    val alreadyDelivered: List<KernelTupleStringString>
+)
+
+@Serializable
+data class KernelRefusalWire(
+    val ended: String? = null
+)
+
+@Serializable
 enum class KernelRepaintReason {
     @SerialName("rows-changed") rowsChanged
 }
+
+@Serializable
+data class KernelReseedLeg(
+    val orbital: String,
+    val leg: KernelEventRequest,
+    val foldOnlyOnSuccess: Boolean
+)
+
+@Serializable
+data class KernelReseedPlan(
+    val legs: List<KernelReseedLeg>,
+    val retries: Long
+)
 
 @Serializable
 data class KernelRoutedLeg(
@@ -375,6 +544,13 @@ data class KernelServerEffectResult(
     val code: KernelServerEffectCode? = null,
     val target: String? = null,
     val routed: String? = null
+)
+
+@Serializable
+data class KernelSessionHeld(
+    val orbital: String,
+    val entityId: String? = null,
+    val locale: String? = null
 )
 
 @Serializable

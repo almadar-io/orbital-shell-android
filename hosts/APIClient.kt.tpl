@@ -39,6 +39,9 @@ data class LiveBroadcastItem(
     val originClientId: String? = null
 )
 
+/** A host's answer to a posted leg: its HTTP status and raw body. */
+data class OrbitalAnswer(val status: Int, val body: String)
+
 /**
  * The ONLY transport the generated client speaks: post one server leg (the
  * request `kernel.dispatch` produced) to `/api/orbitals/{{orbital}}/events`,
@@ -77,7 +80,11 @@ class OrbitalApi(baseUrl: String) {{
      * decode/re-encode round trip. `orbital` is the owning orbital the kernel
      * reported for the dispatched trait (`KernelDispatchResult.orbital`).
      */
-    suspend fun postServerLeg(orbital: String, request: KernelServerLeg): Result<String> {{
+    suspend fun postServerLeg(orbital: String, request: KernelServerLeg): Result<String> =
+        postServerLegAnswer(orbital, request).map {{ it.body }}
+
+    /** [postServerLeg] with the HTTP status kept, for the kernel to read a refusal by (`OrbitalKernel.refusalOfAnswer`). */
+    suspend fun postServerLegAnswer(orbital: String, request: KernelServerLeg): Result<OrbitalAnswer> {{
         return try {{
             val response = client.post {{
                 url("$baseUrl/api/orbitals/$orbital/events")
@@ -85,7 +92,31 @@ class OrbitalApi(baseUrl: String) {{
                 authToken?.let {{ header("Authorization", "Bearer $it") }}
                 setBody(apiJson.encodeToString(KernelServerLeg.serializer(), request))
             }}
-            Result.success(response.body())
+            Result.success(OrbitalAnswer(response.status.value, response.body()))
+        }} catch (e: Throwable) {{
+            Result.failure(e)
+        }}
+    }}
+
+    /**
+     * Tell the host the program this client runs (`POST /api/orbitals/register`) and return its answer, which declares
+     * whether it holds the circuit state. A host with no such route (404/405) declares nothing: the answer is `{{}}`, the
+     * client keeps carrying the circuit state, and that is logged.
+     */
+    suspend fun register(schemaFile: java.io.File): Result<String> {{
+        return try {{
+            val response = client.post {{
+                url("$baseUrl/api/orbitals/register")
+                contentType(ContentType.Application.Json)
+                authToken?.let {{ header("Authorization", "Bearer $it") }}
+                setBody("{{\"schema\":" + schemaFile.readText() + "}}")
+            }}
+            if (response.status.value == 404 || response.status.value == 405) {{
+                android.util.Log.w("Orbital", "the host has no register route and declared no topology: its circuit state is carried on every leg")
+                Result.success("{{}}")
+            }} else {{
+                Result.success(response.body())
+            }}
         }} catch (e: Throwable) {{
             Result.failure(e)
         }}
