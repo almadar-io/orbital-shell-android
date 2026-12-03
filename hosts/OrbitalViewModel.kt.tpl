@@ -424,7 +424,6 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
             android.util.Log.e("Orbital", "NAVIGATE dropped: no actionPayload.url")
             return
         }}
-        openedRoute = url
         viewModelScope.launch {{ _navigationEvents.emit(url) }}
     }}
 
@@ -491,10 +490,6 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
         }}
     }}
 
-    /** The traits this client INITed, per owning orbital, and the route it last opened: what the kernel sets the session up from when the host ends it (EXEC-DIST-9). */
-    private val mountedSeeds = mutableMapOf<String, MutableList<String>>()
-    private var openedRoute: String? = null
-
     /** Viewer each gated trait was last INITed for: a new viewer re-INITs it (the web keys the page by viewer). */
     private val gatedInitViewer = mutableMapOf<String, String>()
 
@@ -548,10 +543,6 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
                 return@launch
             }}
             android.util.Log.i("Orbital", "dispatch trait=$trait event=$event mode=${{result.mode}} serverLegs=${{result.serverLegs.size}}")
-            if (event == "INIT") {{
-                val seeds = mountedSeeds.getOrPut(result.orbital) {{ mutableListOf() }}
-                if (trait !in seeds) seeds.add(trait)
-            }}
             foldDispatch(trait, result)
         }}
     }}
@@ -880,18 +871,9 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     private suspend fun postReseeding(k: OrbitalKernel, orbital: String, leg: KernelServerLeg): Result<String> {{
         val (first, firstEnded) = postLegReadingRefusal(orbital, leg)
         if (!firstEnded) return first
-        val held = buildMap<String, JsonElement> {{
-            put("orbital", JsonPrimitive(orbital))
-            put("mounted", JsonArray(mountedSeeds.map {{ (mountedOrbital, traits) ->
-                JsonObject(mapOf(
-                    "orbital" to JsonPrimitive(mountedOrbital),
-                    "seeds" to JsonArray(traits.map {{ trait -> JsonObject(mapOf("trait" to JsonPrimitive(trait), "event" to JsonPrimitive("INIT"))) }}),
-                ))
-            }}))
-            openedRoute?.let {{ route -> put("opened", JsonObject(mapOf("route" to JsonPrimitive(route)))) }}
-        }}
+        val held = JsonObject(mapOf("orbital" to JsonPrimitive(orbital)))
         val plan = try {{
-            kernelCalls.withLock {{ k.planReseed(kernelJson.encodeToString(JsonElement.serializer(), JsonObject(held))) }}
+            kernelCalls.withLock {{ k.planReseed(kernelJson.encodeToString(JsonElement.serializer(), held)) }}
         }} catch (failure: KernelWireException) {{
             return Result.failure(failure)
         }}

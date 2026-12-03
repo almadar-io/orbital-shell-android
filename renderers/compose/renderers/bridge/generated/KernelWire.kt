@@ -43,7 +43,8 @@ data class KernelAppliedWire(
     val response: KernelEventResponse,
     val hostPaints: List<KernelClientEffectByTrait>,
     val serverLegs: List<KernelRoutedLeg>,
-    val resync: KernelFramesResync? = null
+    val resync: KernelFramesResync? = null,
+    val surfaced: List<KernelTransitionRejection>
 )
 
 @Serializable
@@ -284,6 +285,21 @@ data class KernelMountSeed(
 )
 
 @Serializable
+data class KernelPlannedDispatch(
+    val legs: List<KernelPlannedLeg>,
+    val awaiting: List<KernelAwaitingTrait>,
+    val layer: Long? = null
+)
+
+@Serializable
+data class KernelPlannedLeg(
+    val orbital: String,
+    val leg: KernelEventRequest,
+    val keepsState: Boolean,
+    val alreadyDelivered: List<KernelTupleStringString>
+)
+
+@Serializable
 data class KernelRefusalWire(
     val ended: String? = null
 )
@@ -292,6 +308,19 @@ data class KernelRefusalWire(
 enum class KernelRepaintReason {
     @SerialName("rows-changed") rowsChanged
 }
+
+@Serializable
+data class KernelReseedLeg(
+    val orbital: String,
+    val leg: KernelEventRequest,
+    val foldOnlyOnSuccess: Boolean
+)
+
+@Serializable
+data class KernelReseedPlan(
+    val legs: List<KernelReseedLeg>,
+    val retries: Long
+)
 
 @Serializable
 data class KernelRoutedLeg(
@@ -388,6 +417,13 @@ data class KernelServerEffectResult(
     val code: KernelServerEffectCode? = null,
     val target: String? = null,
     val routed: String? = null
+)
+
+@Serializable
+data class KernelSessionHeld(
+    val orbital: String,
+    val entityId: String? = null,
+    val locale: String? = null
 )
 
 @Serializable
