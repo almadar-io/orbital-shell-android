@@ -102,6 +102,24 @@ sealed class KernelClientIn {
     @Serializable
     @SerialName("wake")
     object Wake : KernelClientIn()
+    @Serializable
+    @SerialName("feedStart")
+    object FeedStart : KernelClientIn()
+    @Serializable
+    @SerialName("feedStop")
+    object FeedStop : KernelClientIn()
+    @Serializable
+    @SerialName("feedOpened")
+    object FeedOpened : KernelClientIn()
+    @Serializable
+    @SerialName("feedClosed")
+    data class FeedClosed(val refused: Boolean) : KernelClientIn()
+    @Serializable
+    @SerialName("feedFrame")
+    data class FeedFrame(val id: String? = null, val data: String) : KernelClientIn()
+    @Serializable
+    @SerialName("presence")
+    data class Presence(val away: Boolean) : KernelClientIn()
 }
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -126,6 +144,12 @@ sealed class KernelClientOut {
     @Serializable
     @SerialName("nextWake")
     data class NextWake(val inMs: Long? = null) : KernelClientOut()
+    @Serializable
+    @SerialName("openFeed")
+    data class OpenFeed(val since: String? = null) : KernelClientOut()
+    @Serializable
+    @SerialName("closeFeed")
+    object CloseFeed : KernelClientOut()
 }
 
 @Serializable
