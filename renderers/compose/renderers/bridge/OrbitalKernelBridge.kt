@@ -46,6 +46,15 @@ object OrbitalKernelBridge {
     /** Destroy a handle previously created with [nativeInit]. */
     external fun nativeDestroy(handle: Long)
 
+    /** Post one `KernelClientIn` (JSON) into the client port; the input number, or -1 when refused. */
+    external fun nativePost(handle: Long, messageJson: String): Long
+
+    /** Run what was posted, at the monotonic `nowMs`, until every job waits on an answer. */
+    external fun nativeRun(handle: Long, nowMs: Long)
+
+    /** Everything the port asks of the host now: a `KernelClientOut` JSON array. */
+    external fun nativeTake(handle: Long): String?
+
     /** Dispatch one event; returns the `KernelDispatchResult` JSON envelope, or null. */
     external fun nativeDispatch(
         handle: Long,
