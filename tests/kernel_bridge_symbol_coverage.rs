@@ -65,7 +65,7 @@ fn the_bridge_applies_frame_deltas_by_version_and_reads_no_response_entity_by_tr
     assert!(KERNEL_BRIDGE_KT.contains("external fun nativeFramesSince"));
     assert!(KERNEL_BRIDGE_KT.contains("class KernelFrameView"));
     assert!(VIEW_MODEL_KT.contains("frameView.apply(delta) == KernelFrameApply.GAP"));
-    assert!(VIEW_MODEL_KT.contains("resyncFrames"));
+    assert!(!VIEW_MODEL_KT.contains("resyncFrames"), "the client port resyncs frames (P-058 step 11, client port step 2); the view model never does");
     assert!(!VIEW_MODEL_KT.contains("response.entityByTrait"));
     let response_class = KERNEL_WIRE_KT
         .split("data class KernelEventResponse")

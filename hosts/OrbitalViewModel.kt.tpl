@@ -165,14 +165,18 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
         }}
     }}
 
-    /** Returns a host ask's answer: dispatches the event of the outcome it reached to the asking trait, with the call's key. An ask that declared no route for the outcome fires nothing. */
+    /** Returns a host ask's answer: the kernel names the dispatch its outcome starts (the rule every client host returns its asks through). An ask that declared no route for the outcome fires nothing. */
     private fun returnHostAsk(completion: JsonElement?, ok: Map<String, JsonElement>? = null, error: String = "", kind: String = "") {{
-        val declared = completion as? JsonObject ?: return
-        val trait = (declared["trait"] as? JsonPrimitive)?.contentOrNull ?: return
-        val event = ((if (ok != null) declared["success"] else declared["failure"]) as? JsonPrimitive)?.contentOrNull ?: return
-        val payload = (ok ?: mapOf("error" to JsonPrimitive(error), "kind" to JsonPrimitive(kind))).toMutableMap()
-        (declared["key"] as? JsonPrimitive)?.contentOrNull?.let {{ payload["key"] = JsonPrimitive(it) }}
-        sendEvent(trait, event, JsonObject(payload), (declared["entityId"] as? JsonPrimitive)?.contentOrNull)
+        val declared = completion ?: return
+        val live = kernel ?: return
+        val outcome = if (ok != null) JsonObject(mapOf("ok" to JsonObject(ok))) else JsonObject(mapOf("error" to JsonPrimitive(error), "kind" to JsonPrimitive(kind)))
+        val route = try {{
+            live.hostAskRoute(declared, outcome)
+        }} catch (failure: KernelWireException) {{
+            android.util.Log.e("Orbital", "host-ask answer refused: ${{failure.message}}")
+            return
+        }} ?: return
+        sendEvent(route.trait, route.event, route.payload, route.entityId)
     }}
 
     private fun applyResolvedTheme(theme: KernelResolvedTheme) {{

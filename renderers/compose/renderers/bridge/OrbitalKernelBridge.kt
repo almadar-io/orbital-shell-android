@@ -55,6 +55,9 @@ object OrbitalKernelBridge {
     /** Everything the port asks of the host now: a `KernelClientOut` JSON array. */
     external fun nativeTake(handle: Long): String?
 
+    /** The dispatch a host ask's outcome starts: `KernelHostAskRoute` JSON, or `null` when its ask declared no route for it. */
+    external fun nativeHostAskRoute(handle: Long, completionJson: String, outcomeJson: String): String?
+
     /** The `KernelFrameDelta` JSON a painter at version [since] of the kernel's frames needs. */
     external fun nativeFramesSince(handle: Long, since: Long): String?
 
@@ -157,6 +160,10 @@ sealed class KernelWireException(message: String, cause: Throwable? = null) : Ex
 @Serializable
 private data class KernelErrorWire(val error: String)
 
+/** The dispatch a host ask's outcome starts, as the kernel names it (`orbital_kernel_host_ask_route`). */
+@Serializable
+data class KernelHostAskRoute(val trait: String, val entityId: String? = null, val event: String, val payload: JsonElement)
+
 /** [OrbitalKernel.snapshot] result: every trait's current state plus the resolved `@currentTheme`. */
 data class KernelSnapshot(val states: Map<String, String>, val theme: KernelResolvedTheme?, val canvasTheme: JsonElement? = null, val motion: JsonElement? = null)
 
@@ -229,6 +236,10 @@ class OrbitalKernel private constructor(private val handle: Long) {
 
     /** Everything the port asks of the host now, oldest first. */
     fun take(): List<KernelClientOut> = decode(answer(OrbitalKernelBridge.nativeTake(handle)))
+
+    /** The dispatch [outcome] (`{ ok }` or `{ error, kind }`) of a host ask starts on its declared [completion]; null when it declared no route for it. */
+    fun hostAskRoute(completion: JsonElement, outcome: JsonElement): KernelHostAskRoute? =
+        decode(answer(OrbitalKernelBridge.nativeHostAskRoute(handle, completion.toString(), outcome.toString())))
 
     /** The delta a painter at version [since] of this kernel's frames needs: empty when current, else a snapshot. */
     fun framesSince(since: Long): KernelFrameDelta = decode(answer(OrbitalKernelBridge.nativeFramesSince(handle, since)))
