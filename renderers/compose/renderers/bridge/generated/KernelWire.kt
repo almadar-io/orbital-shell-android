@@ -621,6 +621,8 @@ data class KernelTransitionHop(
     val from: String,
     val to: String,
     val event: String,
+    val owner: String,
+    val crossing: Boolean,
     val firedArm: Long? = null,
     val guardResult: Boolean? = null,
     val effects: List<KernelHopEffect>,

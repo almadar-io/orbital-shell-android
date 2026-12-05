@@ -4514,12 +4514,13 @@ mod tests {
                 && body.contains("kind = \"unavailable\"")
         );
         let ret = &vm[vm.find("private fun returnHostAsk(").unwrap()..];
+        let ret = &ret[..ret.find("\n    }\n").unwrap()];
         assert!(
-            ret.contains("else declared[\"failure\"]) as? JsonPrimitive)?.contentOrNull ?: return"),
-            "an undeclared route fires nothing"
+            ret.contains("live.hostAskRoute(declared, outcome)") && ret.contains("} ?: return"),
+            "the kernel decides the route; an undeclared route fires nothing"
         );
-        assert!(ret.contains("payload[\"key\"] = JsonPrimitive(it)"));
-        assert!(ret.contains("sendEvent(trait, event, JsonObject(payload), (declared[\"entityId\"] as? JsonPrimitive)?.contentOrNull)"));
+        assert!(ret.contains("sendEvent(route.trait, route.event, route.payload, route.entityId)"));
+        assert!(!ret.contains("declared[\""), "the host reads nothing of the declared route itself");
     }
 
     /// `auth/consent` is answered by name on Android: no Custom Tabs flow is wired, so it fails `unavailable` on its failure route.
