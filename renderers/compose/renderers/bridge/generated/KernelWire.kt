@@ -131,7 +131,7 @@ sealed class KernelClientIn {
     data class Leave(val mountKey: String? = null) : KernelClientIn()
     @Serializable
     @SerialName("kept")
-    data class Kept(val identity: KernelFrameIdentity? = null, val locale: String? = null) : KernelClientIn()
+    data class Kept(val identity: KernelFrameIdentity? = null, val locale: String? = null, val trails: Map<String, List<KernelTrailEntry>>? = null) : KernelClientIn()
     @Serializable
     @SerialName("pause")
     object Pause : KernelClientIn()
@@ -154,8 +154,20 @@ sealed class KernelClientIn {
     @SerialName("viewerChanged")
     object ViewerChanged : KernelClientIn()
     @Serializable
+    @SerialName("credential")
+    data class Credential(val credential: KernelHostCredential) : KernelClientIn()
+    @Serializable
     @SerialName("back")
     object Back : KernelClientIn()
+    @Serializable
+    @SerialName("navigateBack")
+    object NavigateBack : KernelClientIn()
+    @Serializable
+    @SerialName("navLabel")
+    data class NavLabel(val label: String) : KernelClientIn()
+    @Serializable
+    @SerialName("navItems")
+    data class NavItems(val items: List<KernelNavItem>) : KernelClientIn()
     @Serializable
     @SerialName("location")
     data class Location(val path: String) : KernelClientIn()
@@ -194,7 +206,7 @@ sealed class KernelClientOut {
     data class Entered(val input: Long, val seeds: List<KernelMountSeed>, val left: List<String>) : KernelClientOut()
     @Serializable
     @SerialName("page")
-    data class Page(val input: Long, val path: String, val page: String? = null, val label: String? = null, val params: JsonElement, val notFound: Boolean, val hostSignIn: Boolean, val access: KernelPageAccessVerdict, val ancestors: List<KernelPageAncestor>, val history: KernelHistoryStep, val left: List<String>) : KernelClientOut()
+    data class Page(val input: Long, val path: String, val page: String? = null, val label: String? = null, val params: JsonElement, val notFound: Boolean, val hostSignIn: Boolean, val access: KernelPageAccessVerdict, val ancestors: List<KernelPageAncestor>, val history: KernelHistoryStep, val left: List<String>, val trail: List<KernelCrumb>) : KernelClientOut()
     @Serializable
     @SerialName("folded")
     data class Folded(val input: Long, val response: KernelEventResponse) : KernelClientOut()
@@ -217,9 +229,21 @@ sealed class KernelClientOut {
     @SerialName("keepIdentity")
     data class KeepIdentity(val identity: KernelFrameIdentity? = null) : KernelClientOut()
     @Serializable
+    @SerialName("keepTrails")
+    data class KeepTrails(val trails: Map<String, List<KernelTrailEntry>>) : KernelClientOut()
+    @Serializable
+    @SerialName("trail")
+    data class Trail(val input: Long, val trail: List<KernelCrumb>) : KernelClientOut()
+    @Serializable
     @SerialName("keepLocale")
     data class KeepLocale(val locale: String? = null) : KernelClientOut()
 }
+
+@Serializable
+data class KernelCrumb(
+    val href: String,
+    val label: String
+)
 
 @Serializable
 data class KernelDeliveryRecord(
@@ -437,6 +461,13 @@ data class KernelHopObservation(
     val entityAfter: JsonElement
 )
 
+@Serializable
+enum class KernelHostCredential {
+    @SerialName("restoring") restoring,
+    @SerialName("held") held,
+    @SerialName("absent") absent
+}
+
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @JsonClassDiscriminator("kind")
@@ -495,6 +526,12 @@ data class KernelMountedSeed(
     val event: String,
     val mode: KernelDispatchMode,
     val response: KernelEventResponse
+)
+
+@Serializable
+data class KernelNavItem(
+    val href: String,
+    val label: String
 )
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -666,6 +703,14 @@ data class KernelStatefulLegWire(
     val orbital: String,
     val leg: KernelEventRequest,
     val awaiting: List<KernelAwaitingTrait>
+)
+
+@Serializable
+data class KernelTrailEntry(
+    val href: String,
+    val page: String,
+    val label: String? = null,
+    val pageLabel: String? = null
 )
 
 @Serializable

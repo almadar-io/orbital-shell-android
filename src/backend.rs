@@ -2868,7 +2868,7 @@ mod tests {
         let content = generate_view_model_file(&module).content;
         assert!(content.contains(r#"post(KernelClientIn.Navigate(path = path, params = params, crumb = crumb), "navigate $path")"#));
         assert!(content.contains(r#"post(KernelClientIn.Back, "back")"#));
-        assert!(content.contains("EMBEDDED_TRAITS, this::navigateTo, this::navigateBack, _notifications"));
+        assert!(content.contains("EMBEDDED_TRAITS, this::navigateTo, this::trailBack, _notifications"));
         assert!(content.contains("is KernelClientOut.Page -> withContext(Dispatchers.Main) {"));
         assert!(content.contains("KernelHistoryStep.push -> backDepth + 1"));
         assert!(content.contains("KernelHistoryStep.back -> (backDepth - 1).coerceAtLeast(0)"));
@@ -4222,7 +4222,7 @@ mod tests {
         let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
         assert!(!vm.contains("SIGN_OUT_EVENT"));
         assert!(
-            vm.contains("EMBEDDED_TRAITS, this::navigateTo, this::navigateBack, _notifications, this::answerHostAsk)")
+            vm.contains("EMBEDDED_TRAITS, this::navigateTo, this::trailBack, _notifications, this::answerHostAsk)")
         );
         let answer = vm
             .find(

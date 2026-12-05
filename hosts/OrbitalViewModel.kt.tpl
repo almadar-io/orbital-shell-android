@@ -10,6 +10,7 @@ import generated.patterns.core.KernelClientOut
 import generated.patterns.core.KernelFrameIdentity
 import generated.patterns.core.KernelLegAnswer
 import generated.patterns.core.KernelHistoryStep
+import generated.patterns.core.KernelHostCredential
 import generated.patterns.core.KernelLazyAnswer
 import generated.patterns.core.KernelEventResponse
 import generated.patterns.core.KernelWireException
@@ -315,7 +316,7 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     private val posted = mutableMapOf<Long, String>()
     private var wake: Job? = null
 
-    private val effectHandlers = EffectHandlers(_uiSlots, _traitContent, _mainOrder, _lastMainWriter, EMBEDDED_TRAITS, this::navigateTo, this::navigateBack, _notifications, this::answerHostAsk) {{
+    private val effectHandlers = EffectHandlers(_uiSlots, _traitContent, _mainOrder, _lastMainWriter, EMBEDDED_TRAITS, this::navigateTo, this::trailBack, _notifications, this::answerHostAsk) {{
         trait, event, payload -> sendEvent(trait, event, payload)
     }}
 
@@ -390,7 +391,13 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
         if (!identityChanged || !isReady) return
         post(KernelClientIn.FeedStop, "feed stop")
         post(KernelClientIn.FeedStart, "feed start")
+        postCredential(next)
         post(KernelClientIn.ViewerChanged, "viewer changed")
+    }}
+
+    /** Tells the kernel whether a credential is held; it decides each signed-in page's access from that. */
+    private fun postCredential(session: OrbitalAuthSession?) {{
+        post(KernelClientIn.Credential(credential = if (session != null) KernelHostCredential.held else KernelHostCredential.absent), "credential")
     }}
 
     /** Refreshes the ID token when the app returns to the foreground. */
@@ -414,9 +421,14 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
         post(KernelClientIn.Navigate(path = path, params = params, crumb = crumb), "navigate $path")
     }}
 
-    /** The kernel returns to the page before the open one (`navigate-back`, the system back). */
+    /** The kernel returns to the page visited before the open one (the system back). */
     fun navigateBack() {{
         post(KernelClientIn.Back, "back")
+    }}
+
+    /** The kernel opens the entry before the open page in its orbital's trail (`navigate-back`). */
+    fun trailBack() {{
+        post(KernelClientIn.NavigateBack, "navigate-back")
     }}
 
     /**
@@ -426,6 +438,7 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     fun start() {{
         viewModelScope.launch {{
             kernelReady.await()
+            postCredential(auth.session.value)
             val route = DebugLaunch.initialRoute?.takeIf {{ it.isNotEmpty() }}
             DebugLaunch.initialRoute = null
             if (route == null) post(KernelClientIn.Start, "start") else navigateTo(route)
@@ -540,6 +553,8 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
                 val locale = out.locale
                 if (locale == null) remove(KEPT_LOCALE) else putString(KEPT_LOCALE, locale)
             }}.apply()
+            // The port lives as long as the app's process, and so do its trails.
+            is KernelClientOut.KeepTrails, is KernelClientOut.Trail -> Unit
             is KernelClientOut.OpenFeed -> openFeed(out.since)
             is KernelClientOut.CloseFeed -> {{
                 feedStream?.cancel()
