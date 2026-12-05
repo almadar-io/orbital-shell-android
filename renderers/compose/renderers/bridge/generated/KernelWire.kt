@@ -148,6 +148,12 @@ sealed class KernelClientIn {
     @SerialName("navigate")
     data class Navigate(val path: String, val params: JsonElement? = null, val crumb: String? = null) : KernelClientIn()
     @Serializable
+    @SerialName("start")
+    object Start : KernelClientIn()
+    @Serializable
+    @SerialName("viewerChanged")
+    object ViewerChanged : KernelClientIn()
+    @Serializable
     @SerialName("back")
     object Back : KernelClientIn()
     @Serializable
@@ -182,7 +188,7 @@ sealed class KernelClientOut {
     data class Entered(val input: Long, val seeds: List<KernelMountSeed>, val left: List<String>) : KernelClientOut()
     @Serializable
     @SerialName("page")
-    data class Page(val input: Long, val path: String, val page: String? = null, val label: String? = null, val params: JsonElement, val notFound: Boolean, val access: KernelPageAccessVerdict, val ancestors: List<KernelPageAncestor>, val history: KernelHistoryStep) : KernelClientOut()
+    data class Page(val input: Long, val path: String, val page: String? = null, val label: String? = null, val params: JsonElement, val notFound: Boolean, val hostSignIn: Boolean, val access: KernelPageAccessVerdict, val ancestors: List<KernelPageAncestor>, val history: KernelHistoryStep) : KernelClientOut()
     @Serializable
     @SerialName("folded")
     data class Folded(val input: Long, val response: KernelEventResponse) : KernelClientOut()
