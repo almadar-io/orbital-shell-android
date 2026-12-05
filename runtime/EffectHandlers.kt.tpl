@@ -1,12 +1,12 @@
 package generated
 
-import androidx.navigation.NavHostController
 import generated.patterns.core.AlmadarBus
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
@@ -31,7 +31,8 @@ class EffectHandlers(
     private val mainOrder: MutableStateFlow<List<String>>,
     private val lastMainWriter: MutableStateFlow<String?>,
     private val embeddedTraits: Set<String>,
-    private val navigationEvents: MutableSharedFlow<String>,
+    private val navigate: (path: String, params: JsonElement?, crumb: String?) -> Unit,
+    private val navigateBack: () -> Unit,
     private val notifications: MutableSharedFlow<String>,
     private val onHostAsk: (op: String, args: List<JsonElement>, completion: JsonElement?) -> Unit,
     private val onEmit: (trait: String, event: String, payload: JsonElement?) -> Unit
@@ -44,7 +45,7 @@ class EffectHandlers(
      * fourth element (arity-4/5 form) merges its keys on top of the third
      * (config) as the resolved render props.
      */
-    suspend fun apply(effect: JsonElement, sourceTrait: String, navController: NavHostController? = null) {
+    suspend fun apply(effect: JsonElement, sourceTrait: String) {
         val arr = effect.jsonArray
         if (arr.isEmpty()) return
         val kind = arr[0].jsonPrimitive.content
@@ -84,13 +85,10 @@ class EffectHandlers(
                 }
             }
             "navigate" -> {
-                val path = arr[1].jsonPrimitive.content
-                navigationEvents.emit(path)
-                navController?.navigate(path)
+                val crumb = ((arr.getOrNull(3) as? JsonObject)?.get("crumb") as? JsonPrimitive)?.contentOrNull
+                navigate(arr[1].jsonPrimitive.content, arr.getOrNull(2)?.takeUnless { it is JsonNull }, crumb)
             }
-            "navigate-back" -> {
-                navController?.popBackStack()
-            }
+            "navigate-back" -> navigateBack()
             "host-ask" -> {
                 // A `runsOn: client` host-port effect (`auth/sign-out`, `auth/sign-in`); the view model answers it or refuses it by name,
                 // and returns the answer of one that declared routes to its fourth element's trait.

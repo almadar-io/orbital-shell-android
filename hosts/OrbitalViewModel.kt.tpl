@@ -9,8 +9,7 @@ import generated.patterns.core.KernelClientIn
 import generated.patterns.core.KernelClientOut
 import generated.patterns.core.KernelFrameIdentity
 import generated.patterns.core.KernelLegAnswer
-import generated.patterns.core.KernelLifecycleEvent
-import generated.patterns.core.KernelMountSeed
+import generated.patterns.core.KernelHistoryStep
 import generated.patterns.core.KernelEventResponse
 import generated.patterns.core.KernelWireException
 import generated.patterns.core.KernelFrameApply
@@ -36,7 +35,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -205,9 +203,6 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
         motion = snap.motion
     }}
 
-    /** A debuggable launch carrying the persona token is authenticated by it (the stored session is kept out in that case). */
-    val hasLaunchToken: Boolean get() = DebugLaunch.authToken != null
-
     private val _states = MutableStateFlow<Map<String, String>>(emptyMap())
     val states: StateFlow<Map<String, String>> = _states.asStateFlow()
 
@@ -279,11 +274,12 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     private val _fields = MutableStateFlow<Map<String, JsonObject>>(emptyMap())
     val fields: StateFlow<Map<String, JsonObject>> = _fields.asStateFlow()
 
-    private val _navigationEvents = MutableSharedFlow<String>()
-    val navigationEvents = _navigationEvents
-    private val _rootReplacements = MutableSharedFlow<String>()
-    /** Routes that replace the NavHost's whole back stack (the debug launch's initial route), never push. */
-    val rootReplacements = _rootReplacements
+    /** The page the kernel opened last (`KernelClientOut.Page`); the app renders it and nothing else. */
+    var page: KernelClientOut.Page? by mutableStateOf(null)
+        private set
+    /** Pages behind the open one, counted from the kernel's history steps: at zero, back leaves the app. */
+    var backDepth: Int by mutableStateOf(0)
+        private set
 
     private val _notifications = MutableSharedFlow<String>()
     val notifications = _notifications
@@ -318,17 +314,11 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     private val posted = mutableMapOf<Long, String>()
     private var wake: Job? = null
 
-    private val effectHandlers = EffectHandlers(_uiSlots, _traitContent, _mainOrder, _lastMainWriter, EMBEDDED_TRAITS, _navigationEvents, _notifications, this::answerHostAsk) {{
+    private val effectHandlers = EffectHandlers(_uiSlots, _traitContent, _mainOrder, _lastMainWriter, EMBEDDED_TRAITS, this::navigateTo, this::navigateBack, _notifications, this::answerHostAsk) {{
         trait, event, payload -> sendEvent(trait, event, payload)
     }}
 
     init {{
-        // Every navigation tells the kernel the route it opens; the kernel decides what that posts (EXEC-SEED-2).
-        viewModelScope.launch {{
-            merge(_navigationEvents, _rootReplacements).collect {{ route ->
-                post(KernelClientIn.Mount(route = route, seeds = emptyList()), "open $route")
-            }}
-        }}
         viewModelScope.launch(Dispatchers.IO) {{
             // The program can be tens of MB: it is streamed to a file the native kernel reads, never held as a JVM string.
             val schemaFile = runCatching {{
@@ -399,8 +389,7 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
         if (!identityChanged || !isReady) return
         post(KernelClientIn.FeedStop, "feed stop")
         post(KernelClientIn.FeedStart, "feed start")
-        mountGeneration += 1
-        initAllTraits()
+        post(KernelClientIn.ViewerChanged, "viewer changed")
     }}
 
     /** Refreshes the ID token when the app returns to the foreground. */
@@ -408,10 +397,7 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {{ runCatching {{ auth.refreshIfNeeded() }} }}
     }}
 
-    /**
-     * Routes a renderer-dispatched [NAVIGATE_EVENT] envelope (`actionPayload.url`) into the same
-     * `navigationEvents` sink the kernel `navigate` effect emits to.
-     */
+    /** Routes a renderer-dispatched [NAVIGATE_EVENT] envelope (`actionPayload.url`) to the kernel, as a `navigate` effect is. */
     fun navigate(envelope: JsonElement?) {{
         val url = ((envelope as? JsonObject)?.get("actionPayload") as? JsonObject)
             ?.get("url")?.jsonPrimitive?.contentOrNull
@@ -419,75 +405,29 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
             android.util.Log.e("Orbital", "NAVIGATE dropped: no actionPayload.url")
             return
         }}
-        viewModelScope.launch {{ _navigationEvents.emit(url) }}
+        navigateTo(url)
+    }}
+
+    /** The kernel resolves [path], decides its access, opens and mounts it, and answers the page to render. */
+    fun navigateTo(path: String, params: JsonElement? = null, crumb: String? = null) {{
+        post(KernelClientIn.Navigate(path = path, params = params, crumb = crumb), "navigate $path")
+    }}
+
+    /** The kernel returns to the page before the open one (`navigate-back`, the system back). */
+    fun navigateBack() {{
+        post(KernelClientIn.Back, "back")
     }}
 
     /**
-     * `ORBITAL_INITIAL_ROUTE` (a debug launch) replaces the back stack's root with that page, as a
-     * web `page.goto` replaces the page: no pushed destination, no back affordance. Consumed once;
-     * the start route needs no replacement.
+     * Opens the app once the kernel is loaded: the kernel's first page, or `ORBITAL_INITIAL_ROUTE` (a debug launch),
+     * which replaces the first entry as a web `page.goto` does. Consumed once.
      */
-    fun openInitialRoute(startRoute: String) {{
-        val route = DebugLaunch.initialRoute?.takeIf {{ it.isNotEmpty() }} ?: return
-        DebugLaunch.initialRoute = null
-        if (route != startRoute) viewModelScope.launch {{ _rootReplacements.emit(route) }}
-    }}
-
-    /**
-     * Seeds `states[trait]` from the declared initial state if not already
-     * set (before the kernel snapshot lands). No dispatch: `INIT` fires
-     * exactly once per trait, at app mount, via `initAllTraits`.
-     */
-    fun initTrait(trait: String) {{
-        if (_states.value[trait] == null) {{
-            _states.value = _states.value + (trait to (INITIAL_STATES[trait] ?: "idle"))
-        }}
-    }}
-
-    /**
-     * Fire `INIT` once for every trait that declares it, in declaration
-     * order, so every `@trait.X` peer's content is indexed into
-     * `traitContent` before any page reads it — mirrors
-     * `ClientCore::init_all_traits_blocking`. Called once at app mount;
-     * awaits the kernel so a fast-mounting Compose tree never races it.
-     */
-    fun initAllTraits() {{
+    fun start() {{
         viewModelScope.launch {{
             kernelReady.await()
-            enteredTraits.clear()
-            enteredTraits += TRAITS_WITH_INIT
-            post(KernelClientIn.Enter(mountKey = mountKey(), traits = enteredTraits.toList()), "enter")
-            TRAITS_WITH_INIT.forEach {{ initTrait(it) }}
-            post(KernelClientIn.Mount(seeds = TRAITS_WITH_INIT.map {{ KernelMountSeed(it, KernelLifecycleEvent.INIT) }}), "mount")
-        }}
-    }}
-
-    /** The traits this app's page holds: every INIT trait, then each gated page's traits once its viewer is admitted. */
-    private val enteredTraits = linkedSetOf<String>()
-    /** Bumped when the identity changes, so the app re-enters as a new mount and every trait INITs afresh. */
-    private var mountGeneration = 0
-    private fun mountKey() = "app#$mountGeneration"
-
-    /** Viewer each gated trait was last INITed for: a new viewer re-INITs it (the web keys the page by viewer). */
-    private val gatedInitViewer = mutableMapOf<String, String>()
-
-    /**
-     * Mount a gated page's circuit for an authenticated [viewer] — the twin of the web
-     * `PageAccessHost` mounting the page only once its viewer is authenticated. Its gated-only
-     * traits join the mount and INIT once per viewer.
-     */
-    fun mountGatedPage(path: String, viewer: String) {{
-        viewModelScope.launch {{
-            kernelReady.await()
-            val pending = GATED_PAGE_TRAITS[path].orEmpty().filter {{ gatedInitViewer[it] != viewer }}
-            if (pending.isEmpty()) return@launch
-            enteredTraits += pending
-            post(KernelClientIn.Enter(mountKey = mountKey(), traits = enteredTraits.toList()), "enter $path")
-            pending.forEach {{ trait ->
-                gatedInitViewer[trait] = viewer
-                initTrait(trait)
-            }}
-            post(KernelClientIn.Mount(seeds = pending.map {{ KernelMountSeed(it, KernelLifecycleEvent.INIT) }}), "mount $path")
+            val route = DebugLaunch.initialRoute?.takeIf {{ it.isNotEmpty() }}
+            DebugLaunch.initialRoute = null
+            if (route == null) post(KernelClientIn.Start, "start") else navigateTo(route)
         }}
     }}
 
@@ -559,9 +499,14 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
                 raiseAwaiting(out.input, out.awaiting.flatMap {{ AwaitRenders.matching(it) }})
             }}
             is KernelClientOut.Awaiting -> raiseAwaiting(out.input, out.awaiting.flatMap {{ AwaitRenders.matching(it) }})
-            is KernelClientOut.Entered -> {{
-                if (out.left.isNotEmpty()) android.util.Log.i("Orbital", "left the page: ${{out.left.joinToString()}}")
-                if (out.seeds.isNotEmpty()) post(KernelClientIn.Mount(seeds = out.seeds), "mount entered")
+            is KernelClientOut.Entered -> if (out.left.isNotEmpty()) android.util.Log.i("Orbital", "left the page: ${{out.left.joinToString()}}")
+            is KernelClientOut.Page -> withContext(Dispatchers.Main) {{
+                backDepth = when (out.history) {{
+                    KernelHistoryStep.push -> backDepth + 1
+                    KernelHistoryStep.back -> (backDepth - 1).coerceAtLeast(0)
+                    KernelHistoryStep.replace, KernelHistoryStep.keep -> backDepth
+                }}
+                page = out
             }}
             is KernelClientOut.Folded -> foldResponse(out.response)
             is KernelClientOut.Done -> {{
@@ -726,17 +671,12 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     companion object {{
         /** The event a renderer emits for a `navigatesTo` action or a nav item; `SlotContent` routes it to [navigate] before kernel dispatch. */
         const val NAVIGATE_EVENT = "NAVIGATE"
-        /** The host's own sign-in route (`HOST_SIGN_IN_ROUTE`): no page declares it, the NavHost renders `OrbitalSignInScreen`. */
-        const val HOST_SIGN_IN_ROUTE = "{host_sign_in_route}"
         private const val RESOLVED_SCHEMA_ASSET = "resolved_schema.json"
         private const val KEPT_STORE = "orbital.kept"
         private const val KEPT_IDENTITY = "identity"
         private const val KEPT_LOCALE = "locale"
         private const val LANGUAGE_ASSET = "language.json"
         private const val BASE_URL = "{base_url}"
-        private val INITIAL_STATES: Map<String, String> = {initial_states}
-        private val TRAITS_WITH_INIT: Set<String> = {traits_with_init}
-        private val GATED_PAGE_TRAITS: Map<String, List<String>> = {gated_page_traits}
         /** Traits embedded via `@trait.X` by a sibling: indexed in `traitContent` for the splice, never a `main` owner. */
         private val EMBEDDED_TRAITS: Set<String> = {embedded_traits}
     }}

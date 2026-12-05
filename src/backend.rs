@@ -620,33 +620,6 @@ fn generate_effect_handlers_file() -> GeneratedFile {
     }
 }
 
-/// Trait name -> declared initial state (`OirTrait::initial_state`, falling
-/// back to the first declared state). Seeded client-side because the server
-/// is stateless per request and exposes no `GET /state` — mirrors the TS
-/// hook's own `initialState` constant (`trait_logic.rs`).
-fn kotlin_initial_states_table(module: &OirModule) -> String {
-    if module.traits.is_empty() {
-        return "emptyMap()".to_string();
-    }
-    let entries: Vec<String> = module
-        .traits
-        .iter()
-        .map(|t| {
-            let initial = t
-                .initial_state()
-                .map(|s| s.name.clone())
-                .or_else(|| t.states.first().map(|s| s.name.clone()))
-                .unwrap_or_else(|| "idle".to_string());
-            format!(
-                "        \"{}\" to \"{}\",",
-                escape_double_quoted(&t.name),
-                escape_double_quoted(&initial)
-            )
-        })
-        .collect();
-    format!("mapOf(\n{}\n    )", entries.join("\n"))
-}
-
 /// Traits referenced via `@trait.X` by a sibling's render-ui. They paint only inside the host's
 /// frame, so they never own `main` (`orbital_core::ir::build_embedded_trait_set`).
 fn kotlin_embedded_traits_set(module: &OirModule) -> String {
@@ -662,61 +635,6 @@ fn kotlin_embedded_traits_set(module: &OirModule) -> String {
         .map(|n| format!("\"{}\"", escape_double_quoted(n)))
         .collect();
     format!("setOf({})", quoted.join(", "))
-}
-
-/// Traits that declare an `INIT` event — only these auto-dispatch on mount,
-/// mirroring the TS shell's `generate_auto_init_effect` (a trait with no
-/// declared `INIT` handler never sends one).
-fn declares_init(module: &OirModule, name: &str) -> bool {
-    module
-        .traits
-        .iter()
-        .any(|t| t.name == name && t.events.iter().any(|e| e.key == "INIT"))
-}
-
-/// Traits INITed at app mount: every trait declaring `INIT` except those only
-/// gated pages bind (`orbital_core::ir::gated_only_traits`), which INIT when
-/// their page first composes for an authenticated viewer.
-fn kotlin_traits_with_init_set(module: &OirModule) -> String {
-    let gated = orbital_core_base::ir::gated_only_traits(module);
-    let names: Vec<String> = module
-        .traits
-        .iter()
-        .filter(|t| t.events.iter().any(|e| e.key == "INIT"))
-        .filter(|t| !gated.contains(&t.name))
-        .map(|t| format!("\"{}\"", escape_double_quoted(&t.name)))
-        .collect();
-    if names.is_empty() {
-        "emptySet()".to_string()
-    } else {
-        format!("setOf({})", names.join(", "))
-    }
-}
-
-/// `mapOf(path to listOf(trait, ...))` — each gated page's INIT-declaring gated-only traits.
-fn kotlin_gated_page_traits(module: &OirModule) -> String {
-    let entries: Vec<String> = orbital_core_base::ir::gated_page_traits(module)
-        .into_iter()
-        .filter_map(|(path, traits)| {
-            let names: Vec<String> = traits
-                .iter()
-                .filter(|t| declares_init(module, t))
-                .map(|t| format!("\"{}\"", escape_double_quoted(t)))
-                .collect();
-            (!names.is_empty()).then(|| {
-                format!(
-                    "\"{}\" to listOf({})",
-                    escape_double_quoted(&path),
-                    names.join(", ")
-                )
-            })
-        })
-        .collect();
-    if entries.is_empty() {
-        "emptyMap()".to_string()
-    } else {
-        format!("mapOf({})", entries.join(", "))
-    }
 }
 
 /// `AwaitRenders.kt`: the compiler's `await_render` predictions (`OirModule::await_render_rows`)
@@ -747,19 +665,12 @@ fn generate_view_model_file(module: &OirModule) -> GeneratedFile {
             _ => None,
         })
         .unwrap_or_else(|| "http://10.0.2.2:3030".to_string());
-    let initial_states = kotlin_initial_states_table(module);
-    let traits_with_init = kotlin_traits_with_init_set(module);
-    let gated_page_traits = kotlin_gated_page_traits(module);
     let embedded_traits = kotlin_embedded_traits_set(module);
 
     let content = format!(
         include_str!("../hosts/OrbitalViewModel.kt.tpl"),
         base_url = base_url,
-        initial_states = initial_states,
-        traits_with_init = traits_with_init,
-        gated_page_traits = gated_page_traits,
         embedded_traits = embedded_traits,
-        host_sign_in_route = orbital_core_base::schema::HOST_SIGN_IN_ROUTE
     );
 
     GeneratedFile {
@@ -849,51 +760,12 @@ fun FallbackRenderer(
     }
 }
 
-/// The page boundary for `access: authenticated`, the native twin of `PageAccessHost`
-/// (`@almadar/ui/providers`): the circuit composes only for an authenticated viewer, keyed by that
-/// viewer; any other viewer sees nothing and is sent to the app's declared `signIn` route.
-const AUTHENTICATED_PAGE_KOTLIN: &str = r#"/** Page boundary of an `access: authenticated` page (twin of the web `PageAccessHost`). */
-@Composable
-private fun AuthenticatedPage(
-    path: String,
-    signIn: String,
-    viewModel: OrbitalViewModel,
-    navController: NavHostController,
-    content: @Composable () -> Unit
-) {
-    val session by viewModel.session.collectAsState()
-    if (session != null || viewModel.hasLaunchToken) {
-        val viewer = session?.uid ?: "launch-token"
-        LaunchedEffect(path, viewer) { viewModel.mountGatedPage(path, viewer) }
-        key(session?.uid) { content() }
-    } else {
-        LaunchedEffect(path, signIn) {
-            if (signIn.isNotEmpty()) navController.navigate(signIn) { popUpTo(path) { inclusive = true } }
-        }
-    }
-}
-
-"#;
-
 fn generate_app_file(module: &OirModule) -> GeneratedFile {
     let app_name = to_title_case(&module.name);
-    let start_route = module
-        .initial_page()
-        .map(|p| p.path.clone())
-        .unwrap_or_else(|| "/".to_string());
-
-    let sign_in = escape_double_quoted(
-        module
-            .site
-            .as_ref()
-            .and_then(|site| site.sign_in.as_deref())
-            .unwrap_or_default(),
-    );
-    let page_routes: Vec<String> = module
+    let page_arms: Vec<String> = module
         .pages
         .iter()
         .map(|p| {
-            let path = escape_double_quoted(&p.path);
             let name = escape_double_quoted(&p.name);
             let trait_names = p
                 .traits
@@ -901,44 +773,19 @@ fn generate_app_file(module: &OirModule) -> GeneratedFile {
                 .map(|t| format!("\"{}\"", escape_double_quoted(&t.trait_name)))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let page = format!("GeneratedPage(\"{name}\", viewModel, listOf({trait_names}))");
-            if p.access == Some(orbital_core_base::schema::PageAccess::Authenticated) {
-                format!(
-                    "                composable(\"{path}\") {{ AuthenticatedPage(\"{path}\", \"{sign_in}\", viewModel, navController) {{ {page} }} }}"
-                )
-            } else {
-                format!("                composable(\"{path}\") {{ {page} }}")
-            }
+            format!("                            \"{name}\" -> GeneratedPage(\"{name}\", viewModel, listOf({trait_names}))")
         })
         .collect();
-    let any_gated = module
-        .pages
-        .iter()
-        .any(|p| p.access == Some(orbital_core_base::schema::PageAccess::Authenticated));
-    let authenticated_page = if any_gated {
-        AUTHENTICATED_PAGE_KOTLIN
+    let pages_block = if page_arms.is_empty() {
+        "                            // no pages declared\n".to_string()
     } else {
-        ""
-    };
-    let not_found_navigation = module
-        .not_found_page()
-        .map(|p| {
-            format!(
-                "\n                navController.navigate(\"{}\")",
-                escape_double_quoted(&p.path)
-            )
-        })
-        .unwrap_or_default();
-    let host_route = "                composable(OrbitalViewModel.HOST_SIGN_IN_ROUTE) { OrbitalSignInScreen(viewModel) }\n";
-    let pages_block = if page_routes.is_empty() {
-        format!("{host_route}                // no pages declared\n")
-    } else {
-        format!("{host_route}{}\n", page_routes.join("\n"))
+        format!("{}\n", page_arms.join("\n"))
     };
 
     let content = format!(
         r#"package generated
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -979,10 +826,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import androidx.navigation.NavHostController
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.rememberNavController
 import generated.patterns.core.AlmadarTheme
 import generated.patterns.core.AlmadarThemeModeControl
 import generated.patterns.core.LocalAlmadarCanvasTheme
@@ -1011,15 +854,15 @@ import kotlinx.serialization.json.jsonPrimitive
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun GeneratedApp(viewModel: OrbitalViewModel = viewModel()) {{
-    val navController = rememberNavController()
     val snackbarHostState = remember {{ SnackbarHostState() }}
 
     LaunchedEffect(Unit) {{
-        viewModel.initAllTraits()
+        viewModel.start()
     }}
 
-    LaunchedEffect(viewModel.isReady) {{
-        if (viewModel.isReady) viewModel.openInitialRoute("{1}")
+    // The kernel keeps the history; the system back asks it for the page before, and leaves the app at the first.
+    BackHandler(enabled = viewModel.backDepth > 0) {{
+        viewModel.navigateBack()
     }}
 
     // The kernel hears when the app is resumed and paused; its next wake, not a frame loop, runs its ticks.
@@ -1032,28 +875,6 @@ fun GeneratedApp(viewModel: OrbitalViewModel = viewModel()) {{
                 kotlinx.coroutines.awaitCancellation()
             }} finally {{
                 viewModel.framePause()
-            }}
-        }}
-    }}
-
-    LaunchedEffect(Unit) {{
-        viewModel.navigationEvents.collect {{ path ->
-            try {{
-                navController.navigate(path)
-            }} catch (e: IllegalArgumentException) {{
-                android.util.Log.e("Orbital", "navigate to undeclared route $path", e){not_found_navigation}
-            }}
-        }}
-    }}
-
-    LaunchedEffect(Unit) {{
-        viewModel.rootReplacements.collect {{ path ->
-            try {{
-                navController.navigate(path) {{
-                    popUpTo(navController.graph.startDestinationId) {{ inclusive = true }}
-                }}
-            }} catch (e: IllegalArgumentException) {{
-                android.util.Log.e("Orbital", "initial route is undeclared: $path", e)
             }}
         }}
     }}
@@ -1085,19 +906,24 @@ fun GeneratedApp(viewModel: OrbitalViewModel = viewModel()) {{
                     CircularProgressIndicator()
                 }}
             }} else {{
-                NavHost(
-                    navController = navController,
-                    startDestination = "{}",
-                    modifier = Modifier.padding(padding)
-                ) {{
-{}}}
+                // The page the kernel opened (resolved, access decided, mounted); the host's own sign-in screen when it says so.
+                val page = viewModel.page
+                Box(modifier = Modifier.padding(padding)) {{
+                    when {{
+                        page == null -> {{}}
+                        page.hostSignIn -> OrbitalSignInScreen(viewModel)
+                        else -> key(page.path) {{ when (page.page) {{
+{pages_block}                            else -> {{}}
+                        }} }}
+                    }}
                 }}
             }}
         }}
         }}
     }}
+}}
 
-{}/**
+/**
  * Render a JsonElement slot via the pattern registry. `envelope` is always an
  * `eventEnvelope` (`RenderersCommon.kt`) — `{{"sourceTrait": …, "actionPayload":
  * …}}`, `actionPayload` absent when there is none — so a control under
@@ -1153,10 +979,6 @@ fun GeneratedPage(pageName: String, viewModel: OrbitalViewModel, traitNames: Lis
     // writer, else the last live trait, else the first declared one.
     val liveTraits = mainOrder.filter {{ it in traitNames }}
     val traitName = lastMainWriter?.takeIf {{ it in liveTraits }} ?: liveTraits.lastOrNull() ?: traitNames.firstOrNull() ?: ""
-
-    LaunchedEffect(Unit) {{
-        traitNames.filter {{ it.isNotEmpty() }}.forEach {{ viewModel.initTrait(it) }}
-    }}
 
     // The page body stacks every live writer's Main-role render, each spliced
     // against every peer's current content; every other populated slot is
@@ -1325,7 +1147,8 @@ private fun PageSlots(
     }}
 }}
 "#,
-        app_name, start_route, pages_block, authenticated_page
+        app_name,
+        pages_block = pages_block,
     );
 
     GeneratedFile {
@@ -2874,7 +2697,7 @@ mod tests {
 
         let content = generate_view_model_file(&module).content;
         assert!(content.contains("class OrbitalViewModel"));
-        assert!(content.contains("fun initTrait"));
+        assert!(content.contains("fun start()"));
         assert!(content.contains("fun sendEvent"));
         assert!(content.contains("BASE_URL"));
     }
@@ -2994,25 +2817,20 @@ mod tests {
         assert!(body.contains("out.add(spliceContent(refContent, traitContent, ref, seen + ref))"));
     }
 
-    /// `INITIAL_STATES` must carry a declared initial state for every trait —
-    /// seeded before the kernel's own snapshot lands.
+    /// The host bakes no kernel fact: no initial-state table, no INIT list, no gated-page table. The states come
+    /// from the kernel's snapshot, the mounts from the pages it opens.
     #[test]
-    fn view_model_initial_states_table_has_every_trait() {
+    fn view_model_bakes_no_initial_states_or_init_tables() {
         let mut module = OirModule::new("TestApp", "1.0.0");
         let mut with_init = OirTrait::new("NoteAppLayout");
-        with_init.states.push(OirState::new("editing"));
         with_init.states.push(OirState::initial("browsing"));
         with_init.events.push(OirEvent::new("INIT"));
         module.traits.push(with_init);
-        let mut without_init = OirTrait::new("FavoritesLayout");
-        without_init.states.push(OirState::initial("idle"));
-        module.traits.push(without_init);
-
         let content = generate_view_model_file(&module).content;
-        assert!(content.contains(r#""NoteAppLayout" to "browsing""#));
-        assert!(content.contains(r#""FavoritesLayout" to "idle""#));
-        // Only the trait that declares INIT auto-dispatches it.
-        assert!(content.contains(r#"TRAITS_WITH_INIT: Set<String> = setOf("NoteAppLayout")"#));
+        for baked in ["INITIAL_STATES", "TRAITS_WITH_INIT", "GATED_PAGE_TRAITS", r#""NoteAppLayout" to "browsing""#] {
+            assert!(!content.contains(baked), "{baked}");
+        }
+        assert!(content.contains("_states.value = _states.value + snap.states"), "control: the snapshot seeds the states");
     }
 
     /// With no declared REST service, the default `BASE_URL` must be the
@@ -3027,37 +2845,37 @@ mod tests {
         assert!(content.contains(r#"BASE_URL = "http://10.0.2.2:3030""#));
     }
 
-    /// `initAllTraits` must fire `INIT` for every `TRAITS_WITH_INIT` member once,
-    /// at app mount, and await the kernel first — the per-page `initTrait`
-    /// must NOT also dispatch it (a second dispatch would double-init a
-    /// page's own trait every navigation).
+    /// The app opens through the kernel once it is loaded: its first page, or the debug launch's route, which the
+    /// kernel resolves and mounts like any navigation. The host posts no enter or mount of its own.
     #[test]
-    fn view_model_has_init_all_traits_and_page_mount_only_seeds() {
+    fn view_model_starts_on_the_kernels_first_page_and_mounts_nothing_itself() {
         let module = OirModule::new("TestApp", "1.0.0");
         let content = generate_view_model_file(&module).content;
-        assert!(content.contains("fun initAllTraits"));
-        assert!(content.contains("kernelReady.await()"));
-        assert!(content.contains("TRAITS_WITH_INIT.forEach"));
-        assert!(
-            !content.contains("if (TRAITS_WITH_INIT.contains(trait))"),
-            "initTrait must no longer conditionally dispatch INIT itself"
-        );
+        let start = content.find("fun start()").expect("start");
+        let body = &content[start..start + content[start..].find("\n    }}\n").unwrap_or(400)];
+        assert!(body.contains("kernelReady.await()"), "{body}");
+        assert!(body.contains(r#"post(KernelClientIn.Start, "start")"#), "{body}");
+        assert!(body.contains("navigateTo(route)"), "{body}");
+        assert!(!content.contains("KernelClientIn.Enter(") && !content.contains("KernelClientIn.Mount("));
+        assert!(!content.contains(r#"sendEvent(trait, "INIT")"#));
     }
 
-    /// The page is entered before the INIT seeds are mounted (the kernel holds a seed one trait's INIT emits until
-    /// its receiver's own INIT), so the host posts `enter` and then `mount`.
+    /// Every navigation is the kernel's: a renderer's NAVIGATE, a `navigate` effect and the system back post
+    /// `Navigate`/`Back`, and the page it answers is what the app renders, with the back depth its history steps say.
     #[test]
-    fn init_all_traits_enters_the_page_before_it_mounts_the_init_seeds() {
+    fn view_model_navigates_through_the_kernel_and_renders_the_page_it_answers() {
         let module = OirModule::new("TestApp", "1.0.0");
         let content = generate_view_model_file(&module).content;
-        let enter = content
-            .find(r#"post(KernelClientIn.Enter(mountKey = mountKey(), traits = enteredTraits.toList()), "enter")"#)
-            .expect("initAllTraits must enter the page");
-        let mount = content
-            .find(r#"post(KernelClientIn.Mount(seeds = TRAITS_WITH_INIT.map { KernelMountSeed(it, KernelLifecycleEvent.INIT) }), "mount")"#)
-            .expect("initAllTraits must mount the INIT seeds");
-        assert!(enter < mount, "enter must precede the INIT mount");
-        assert!(!content.contains(r#"sendEvent(trait, "INIT")"#));
+        assert!(content.contains(r#"post(KernelClientIn.Navigate(path = path, params = params, crumb = crumb), "navigate $path")"#));
+        assert!(content.contains(r#"post(KernelClientIn.Back, "back")"#));
+        assert!(content.contains("EMBEDDED_TRAITS, this::navigateTo, this::navigateBack, _notifications"));
+        assert!(content.contains("is KernelClientOut.Page -> withContext(Dispatchers.Main) {"));
+        assert!(content.contains("KernelHistoryStep.push -> backDepth + 1"));
+        assert!(content.contains("KernelHistoryStep.back -> (backDepth - 1).coerceAtLeast(0)"));
+        assert!(!content.contains("_navigationEvents") && !content.contains("rootReplacements"));
+        let handlers = include_str!("../runtime/EffectHandlers.kt.tpl");
+        assert!(handlers.contains("\"navigate-back\" -> navigateBack()"));
+        assert!(!handlers.contains("NavHostController"));
     }
 
     /// Every `clientEffectsByTrait` entry's `effect` must be routed through the
@@ -3195,33 +3013,26 @@ mod tests {
         assert!(paths.contains(&"EffectHandlers.kt"));
 
         let app = output.files.iter().find(|f| f.path == "App.kt").unwrap();
-        assert!(app.content.contains("NavHost"));
-        assert!(app.content.contains("composable(\"/\")"));
-        assert!(app.content.contains("GeneratedPage"));
+        assert!(!app.content.contains("NavHost"), "the kernel keeps the pages and the history");
+        assert!(app.content.contains(r#""Home" -> GeneratedPage("Home", viewModel, listOf("HomeLifecycle"))"#));
+        assert!(app.content.contains("page.hostSignIn -> OrbitalSignInScreen(viewModel)"));
+        assert!(app.content.contains("BackHandler(enabled = viewModel.backDepth > 0) {"));
         assert!(app
             .content
             .contains("AlmadarTheme(tokens = viewModel.themeTokens, mode ="));
         assert!(!app.content.contains("MaterialTheme {"));
     }
 
-    /// `initAllTraits` fires once, at `GeneratedApp` mount — not per page —
-    /// and the debug `Text("State: …")` scaffolding line is gone (real
-    /// content now renders in its place).
+    /// The app starts the kernel once, at `GeneratedApp` mount, never per page, and pages INIT nothing themselves.
     #[test]
-    fn app_calls_init_all_traits_once_and_drops_debug_state_line() {
+    fn app_starts_the_kernel_once_and_pages_init_nothing() {
         let backend = AndroidBackend::new();
         let module = OirModule::new("TestApp", "1.0.0");
         let output = backend.generate(&module);
         let app = output.files.iter().find(|f| f.path == "App.kt").unwrap();
-        assert_eq!(
-            app.content.matches("viewModel.initAllTraits()").count(),
-            1,
-            "initAllTraits must be called exactly once"
-        );
-        assert!(
-            !app.content.contains("Text(\"State: "),
-            "the debug state line must be removed from GeneratedPage/PageBody"
-        );
+        assert_eq!(app.content.matches("viewModel.start()").count(), 1);
+        assert!(!app.content.contains("initTrait") && !app.content.contains("initAllTraits"));
+        assert!(!app.content.contains("Text(\"State: "));
     }
 
     /// The page body and every overlay slot resolve `@trait.X` composition via
@@ -4069,18 +3880,18 @@ mod tests {
             .find(r#"            post(KernelClientIn.FeedStart, "feed start")"#)
             .expect("the feed never starts");
         let ready = vm.find("kernelReady.complete(Unit)").unwrap();
-        let enter = vm.find("post(KernelClientIn.Enter(").unwrap();
+        let start = vm.find(r#"post(KernelClientIn.Start, "start")"#).unwrap();
+        let awaits = vm[..start].rfind("kernelReady.await()").unwrap();
         assert!(
-            adopt < feed && feed < ready && ready < enter,
+            adopt < feed && feed < ready && awaits < start,
             "signed requests need the session first"
         );
         assert!(vm.contains("KeystoreSessionStore(application)"));
         assert!(vm.contains("OrbitalSessionBinding({ api.authToken = it })"));
-        assert!(vm.contains(r#"const val HOST_SIGN_IN_ROUTE = "/login""#));
     }
 
     #[test]
-    fn native_sign_in_identity_change_restarts_the_feed_and_re_enters_under_a_new_mount_key_only_after_ready(
+    fn native_sign_in_identity_change_restarts_the_feed_and_tells_the_kernel_only_after_ready(
     ) {
         let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
         let apply = vm.find("private fun applySession").unwrap();
@@ -4092,10 +3903,9 @@ mod tests {
         let start = body
             .find(r#"post(KernelClientIn.FeedStart, "feed start")"#)
             .unwrap();
-        let generation = body.find("mountGeneration += 1").unwrap();
-        let init = body.find("initAllTraits()").unwrap();
-        assert!(stop < start && start < generation && generation < init);
-        assert!(vm.contains(r#"private fun mountKey() = "app#$mountGeneration""#));
+        let changed = body.find(r#"post(KernelClientIn.ViewerChanged, "viewer changed")"#).unwrap();
+        assert!(stop < start && start < changed);
+        assert!(!vm.contains("mountGeneration"), "the kernel makes the new mount");
     }
 
     #[test]
@@ -4159,11 +3969,10 @@ mod tests {
     }
 
     #[test]
-    fn native_sign_in_host_route_is_in_the_nav_host_and_pages_cannot_shadow_it() {
+    fn native_sign_in_screen_renders_when_the_kernel_names_the_host_sign_in_route() {
         let app = generate_app_file(&OirModule::new("TestApp", "1.0.0")).content;
-        assert!(app.contains(
-            "composable(OrbitalViewModel.HOST_SIGN_IN_ROUTE) { OrbitalSignInScreen(viewModel) }"
-        ));
+        let host = app.find("page.hostSignIn -> OrbitalSignInScreen(viewModel)").unwrap();
+        assert!(host < app.find("else -> key(page.path) { when (page.page) {").unwrap(), "pages cannot shadow it");
         assert!(app.contains("import generated.patterns.core.OrbitalSignInScreen"));
     }
 
@@ -4191,83 +4000,28 @@ mod tests {
         module
     }
 
+    /// Access is the kernel's: an `authenticated` page renders as any page the kernel opened, and the host keeps no
+    /// boundary, sign-in redirect, gated INIT table or viewer key of its own (EXEC-ENDPOINT-3).
     #[test]
-    fn page_access_an_authenticated_page_composes_through_the_boundary_with_the_declared_sign_in() {
-        let app = generate_app_file(&access_module(Some("/login"))).content;
-        assert!(app.contains(
-            r#"composable("/account") { AuthenticatedPage("/account", "/login", viewModel, navController) { GeneratedPage("Account""#
-        ));
-        assert!(app.contains("private fun AuthenticatedPage("));
-        assert!(app.contains("key(session?.uid) { content() }"));
-        assert!(
-            app.contains("navController.navigate(signIn) { popUpTo(path) { inclusive = true } }")
-        );
-    }
-
-    fn gated_trait_module() -> OirModule {
-        let mut module = access_module(Some("/login"));
-        for name in ["AccountView", "HomeView"] {
-            let mut t = orbital_core_base::ir::OirTrait::new(name);
-            t.events.push(orbital_core_base::ir::OirEvent::new("INIT"));
-            module.traits.push(t);
-        }
-        let bind = |name: &str| orbital_core_base::ir::OirTraitBinding {
-            trait_name: name.to_string(),
-            trait_id: None,
-            config: None,
-        };
-        module.pages[0].traits = vec![bind("AccountView")];
-        module.pages[1].traits = vec![bind("HomeView")];
-        module
-    }
-
-    #[test]
-    fn page_access_a_gated_only_trait_inits_when_its_page_mounts_for_a_viewer_not_at_app_start() {
-        let module = gated_trait_module();
-        let vm = generate_view_model_file(&module).content;
-        assert!(vm.contains(r#"TRAITS_WITH_INIT: Set<String> = setOf("HomeView")"#));
-        assert!(vm.contains(r#"GATED_PAGE_TRAITS: Map<String, List<String>> = mapOf("/account" to listOf("AccountView"))"#));
-        assert!(vm.contains("fun mountGatedPage(path: String, viewer: String)"));
-        assert!(vm.contains(r#"post(KernelClientIn.Enter(mountKey = mountKey(), traits = enteredTraits.toList()), "enter $path")"#));
-        assert!(vm.contains(r#"post(KernelClientIn.Mount(seeds = pending.map { KernelMountSeed(it, KernelLifecycleEvent.INIT) }), "mount $path")"#));
-        assert!(vm.contains("gatedInitViewer[it] != viewer"));
+    fn page_access_the_host_keeps_no_boundary_of_its_own() {
+        let module = access_module(Some("/login"));
         let app = generate_app_file(&module).content;
-        assert!(
-            app.contains("LaunchedEffect(path, viewer) { viewModel.mountGatedPage(path, viewer) }")
-        );
-    }
-
-    #[test]
-    fn page_access_control_an_ungated_app_inits_every_trait_at_start() {
-        let mut module = gated_trait_module();
-        module.pages[0].access = None;
+        assert!(app.contains(r#""Account" -> GeneratedPage("Account", viewModel, listOf())"#));
+        for host_copy in ["AuthenticatedPage", "navController", "session?.uid", "hasLaunchToken", "/login"] {
+            assert!(!app.contains(host_copy), "{host_copy}");
+        }
         let vm = generate_view_model_file(&module).content;
-        assert!(vm.contains(r#"TRAITS_WITH_INIT: Set<String> = setOf("AccountView", "HomeView")"#));
-        assert!(vm.contains("GATED_PAGE_TRAITS: Map<String, List<String>> = emptyMap()"));
+        for host_copy in ["mountGatedPage", "gatedInitViewer", "GATED_PAGE_TRAITS", "hasLaunchToken"] {
+            assert!(!vm.contains(host_copy), "{host_copy}");
+        }
     }
 
+    /// Control: public and undeclared pages are arms of the same switch.
     #[test]
-    fn page_access_control_public_and_undeclared_pages_compose_directly() {
-        let app = generate_app_file(&access_module(Some("/login"))).content;
-        assert!(app.contains(r#"composable("/home") { GeneratedPage("Home""#));
-        assert!(app.contains(r#"composable("/about") { GeneratedPage("About""#));
-        let ungated = generate_app_file(&OirModule::new("TestApp", "1.0.0")).content;
-        assert!(!ungated.contains("AuthenticatedPage"));
-    }
-
-    #[test]
-    fn page_access_without_a_declared_sign_in_names_none_and_denial_navigates_nowhere() {
+    fn page_access_control_public_and_undeclared_pages_render_by_name() {
         let app = generate_app_file(&access_module(None)).content;
-        assert!(app.contains(r#"AuthenticatedPage("/account", "", viewModel, navController)"#));
-        assert!(app.contains("if (signIn.isNotEmpty()) navController.navigate(signIn)"));
-    }
-
-    #[test]
-    fn page_access_viewer_is_authenticated_by_a_session_or_the_debug_persona_token() {
-        let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
-        assert!(vm.contains("val hasLaunchToken: Boolean get() = DebugLaunch.authToken != null"));
-        let app = generate_app_file(&access_module(None)).content;
-        assert!(app.contains("if (session != null || viewModel.hasLaunchToken)"));
+        assert!(app.contains(r#""Home" -> GeneratedPage("Home", viewModel, listOf())"#));
+        assert!(app.contains(r#""About" -> GeneratedPage("About", viewModel, listOf())"#));
     }
 
     #[test]
@@ -4278,7 +4032,7 @@ mod tests {
         let start = vm
             .find("fun toggleThemeMode()")
             .expect("toggleThemeMode missing");
-        let toggle = &vm[start..start + vm[start..].find("A debuggable launch").unwrap()];
+        let toggle = &vm[start..start + vm[start..].find("private val _states").unwrap()];
         assert!(toggle.contains(
             r#"live.setThemeMode(if (themeMode == ColorMode.Dark) "light" else "dark")"#
         ));
@@ -4450,7 +4204,7 @@ mod tests {
         assert!(app[route..other].contains("} else {"));
         let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
         assert!(vm.contains("const val NAVIGATE_EVENT = \"NAVIGATE\""));
-        assert!(vm.contains("viewModelScope.launch { _navigationEvents.emit(url) }"));
+        assert!(vm.contains("        navigateTo(url)\n"));
         assert!(vm.contains(
             "android.util.Log.e(\"Orbital\", \"NAVIGATE dropped: no actionPayload.url\")"
         ));
@@ -4468,7 +4222,7 @@ mod tests {
         let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
         assert!(!vm.contains("SIGN_OUT_EVENT"));
         assert!(
-            vm.contains("EMBEDDED_TRAITS, _navigationEvents, _notifications, this::answerHostAsk)")
+            vm.contains("EMBEDDED_TRAITS, this::navigateTo, this::navigateBack, _notifications, this::answerHostAsk)")
         );
         let answer = vm
             .find(
@@ -4538,111 +4292,41 @@ mod tests {
         assert!(body[consent..refuse].contains("returnHostAsk(completion, error = \"auth/consent: this host has no Custom Tabs authorization flow\", kind = \"unavailable\")"));
     }
 
+    /// `ORBITAL_INITIAL_ROUTE` is read only by a debuggable launch and opens through the kernel like any navigation;
+    /// the kernel answers the first page opened as a replace, so no back affordance lands under it.
     #[test]
-    fn an_undeclared_route_is_logged_not_thrown_by_the_single_navigation_sink() {
-        let app = generate_app_file(&OirModule::new("TestApp", "1.0.0")).content;
-        let sink = app.find("viewModel.navigationEvents.collect").unwrap();
-        let tail = &app[sink..];
-        let nav = tail.find("navController.navigate(path)").unwrap();
-        let catch = tail.find("catch (e: IllegalArgumentException)").unwrap();
-        let log = tail.find("navigate to undeclared route $path").unwrap();
-        assert!(nav < catch && catch < log);
-        let effects = generate_effect_handlers_file().content;
-        assert!(effects.contains("navigationEvents.emit(path)"));
-    }
-
-    #[test]
-    fn initial_route_extra_is_read_in_debug_only_and_opens_through_the_navigation_sink() {
+    fn initial_route_extra_is_read_in_debug_only_and_opens_through_the_kernel() {
         let module = OirModule::new("TestApp", "1.0.0");
         let activity = generate_generated_activity_file(&module).content;
         let debuggable = activity.find("if (debuggable) {").unwrap();
-        let read = activity
-            .find(r#"intent.getStringExtra("ORBITAL_INITIAL_ROUTE")"#)
-            .unwrap();
+        let read = activity.find(r#"intent.getStringExtra("ORBITAL_INITIAL_ROUTE")"#).unwrap();
         let set_content = activity.find("setContent {").unwrap();
         assert!(debuggable < read && read < set_content);
         let vm = generate_view_model_file(&module).content;
         assert!(vm.contains("@Volatile var initialRoute: String? = null"));
-        let open = vm.find("fun openInitialRoute(startRoute: String)").unwrap();
-        assert!(vm[open..].contains(
-            "if (route != startRoute) viewModelScope.launch { _rootReplacements.emit(route) }"
-        ));
-        let app = generate_app_file(&module).content;
-        assert!(app.contains("LaunchedEffect(viewModel.isReady) {"));
-        assert!(app.contains("if (viewModel.isReady) viewModel.openInitialRoute(\""));
+        let start = vm.find("fun start()").unwrap();
+        let body = &vm[start..start + vm[start..].find("\n    }\n").unwrap()];
+        assert!(body.contains("DebugLaunch.initialRoute = null"), "consumed once");
+        assert!(body.contains(r#"if (route == null) post(KernelClientIn.Start, "start") else navigateTo(route)"#));
     }
 
+    /// The host names no start page, not-found fallback or undeclared-route handling: the kernel resolves every path,
+    /// its not-found page included, and the app renders the page it answers.
     #[test]
-    fn start_destination_is_the_initial_page_else_the_first() {
+    fn the_app_names_no_start_page_or_not_found_fallback() {
         let mut module = OirModule::new("TestApp", "1.0.0");
         module.pages.push(OirPage::new("Home", "/home"));
         let mut scorecard = OirPage::new("Scorecard", "/scorecard");
         scorecard.is_initial = true;
         module.pages.push(scorecard);
-        assert!(generate_app_file(&module)
-            .content
-            .contains(r#"startDestination = "/scorecard""#));
-        module.pages[1].is_initial = false;
-        assert!(generate_app_file(&module)
-            .content
-            .contains(r#"startDestination = "/home""#));
-    }
-
-    #[test]
-    fn an_undeclared_route_enters_the_not_found_page_when_one_is_declared() {
-        let mut module = OirModule::new("TestApp", "1.0.0");
-        module.pages.push(OirPage::new("Home", "/home"));
-        let sink_of = |module: &OirModule| {
-            let app = generate_app_file(module).content;
-            let at = app.find("viewModel.navigationEvents.collect").unwrap();
-            let end = app[at..].find("rootReplacements.collect").unwrap();
-            app[at..at + end].to_string()
-        };
-        assert!(
-            !sink_of(&module).contains("navController.navigate(\"/missing\")"),
-            "control: no notFound page, no fallback"
-        );
         let mut missing = OirPage::new("Missing", "/missing");
         missing.is_not_found = true;
         module.pages.push(missing);
-        let sink = sink_of(&module);
-        let log = sink.find("navigate to undeclared route $path").unwrap();
-        let fallback = sink.find("navController.navigate(\"/missing\")").unwrap();
-        assert!(log < fallback);
-    }
-
-    #[test]
-    fn no_initial_route_extra_means_the_sink_is_never_emitted_to() {
-        let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
-        let open = vm.find("fun openInitialRoute(startRoute: String)").unwrap();
-        let body = &vm[open..];
-        let early = body
-            .find("DebugLaunch.initialRoute?.takeIf { it.isNotEmpty() } ?: return")
-            .unwrap();
-        let emit = body.find("_rootReplacements.emit(route)").unwrap();
-        assert!(early < emit);
-    }
-
-    #[test]
-    fn initial_route_replaces_the_back_stack_root_instead_of_pushing() {
-        let module = OirModule::new("TestApp", "1.0.0");
         let app = generate_app_file(&module).content;
-        let sink = app.find("viewModel.rootReplacements.collect").unwrap();
-        let tail = &app[sink..sink + app[sink..].find("LaunchedEffect(Unit)").unwrap()];
-        assert!(tail.contains("navController.navigate(path) {"));
-        assert!(
-            tail.contains("popUpTo(navController.graph.startDestinationId) { inclusive = true }")
-        );
-        let vm = generate_view_model_file(&module).content;
-        let open = vm.find("fun openInitialRoute(startRoute: String)").unwrap();
-        assert!(
-            !vm[open..open + vm[open..].find("\n    }\n").unwrap()].contains("_navigationEvents")
-        );
-        // Control: an ordinary navigate effect still pushes through its own sink, without popUpTo.
-        let nav = app.find("viewModel.navigationEvents.collect").unwrap();
-        let nav_tail = &app[nav..nav + app[nav..].find("LaunchedEffect(Unit)").unwrap()];
-        assert!(nav_tail.contains("navController.navigate(path)\n"));
-        assert!(!nav_tail.contains("popUpTo"));
+        for host_copy in ["startDestination", "\"/scorecard\"", "\"/missing\"", "IllegalArgumentException", "popUpTo"] {
+            assert!(!app.contains(host_copy), "{host_copy}");
+        }
+        assert!(app.contains(r#""Missing" -> GeneratedPage("Missing", viewModel, listOf())"#), "control: the page is an arm");
     }
 
     /// Snapshots capture one fixed-width node (not the device root) with an
