@@ -160,6 +160,9 @@ sealed class KernelClientIn {
     @SerialName("location")
     data class Location(val path: String) : KernelClientIn()
     @Serializable
+    @SerialName("lazyRead")
+    data class LazyRead(val ask: Long, val answer: KernelLazyAnswer) : KernelClientIn()
+    @Serializable
     @SerialName("emit")
     data class Emit(val event: String, val payload: JsonElement? = null, val source: KernelBusEventSource? = null) : KernelClientIn()
 }
@@ -171,6 +174,9 @@ sealed class KernelClientOut {
     @Serializable
     @SerialName("register")
     object Register : KernelClientOut()
+    @Serializable
+    @SerialName("readLazy")
+    data class ReadLazy(val ask: Long, val file: String) : KernelClientOut()
     @Serializable
     @SerialName("post")
     data class Post(val ask: Long, val orbital: String, val leg: KernelEventRequest) : KernelClientOut()
@@ -430,6 +436,18 @@ data class KernelHopObservation(
     val entityBefore: JsonElement,
     val entityAfter: JsonElement
 )
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("kind")
+sealed class KernelLazyAnswer {
+    @Serializable
+    @SerialName("read")
+    data class Read(val text: String) : KernelLazyAnswer()
+    @Serializable
+    @SerialName("unreadable")
+    data class Unreadable(val message: String) : KernelLazyAnswer()
+}
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable

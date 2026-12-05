@@ -10,6 +10,7 @@ import generated.patterns.core.KernelClientOut
 import generated.patterns.core.KernelFrameIdentity
 import generated.patterns.core.KernelLegAnswer
 import generated.patterns.core.KernelHistoryStep
+import generated.patterns.core.KernelLazyAnswer
 import generated.patterns.core.KernelEventResponse
 import generated.patterns.core.KernelWireException
 import generated.patterns.core.KernelFrameApply
@@ -485,6 +486,13 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
                 val file = programFile ?: return@launch
                 val answer = withContext(Dispatchers.IO) {{ api.register(file) }}.toLegAnswer()
                 post(KernelClientIn.Registered(answer), "register")
+            }}
+            is KernelClientOut.ReadLazy -> viewModelScope.launch {{
+                // A lazy program ships as an asset beside the resolved program; the kernel loads what this reads.
+                val answer = withContext(Dispatchers.IO) {{
+                    runCatching {{ getApplication<Application>().assets.open(out.file).bufferedReader().use {{ it.readText() }} }}
+                }}.fold({{ KernelLazyAnswer.Read(it) }}, {{ KernelLazyAnswer.Unreadable(it.message ?: "${{out.file}} is not in the app's assets") }})
+                post(KernelClientIn.LazyRead(out.ask, answer), "read ${{out.file}}")
             }}
             is KernelClientOut.Post -> viewModelScope.launch {{
                 val answer = withContext(Dispatchers.IO) {{ api.postServerLegAnswer(out.orbital, out.leg) }}.toLegAnswer()
