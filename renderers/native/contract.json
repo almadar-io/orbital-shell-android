@@ -4,5 +4,5 @@
   "library": "liborbital_android_native_gpu.so",
   "minApi": 26,
   "productionFeatureSet": "native-a11y,native-audio",
-  "researchFeatureSet": "native-a11y,native-audio,research-audio,research-drag,research-dock,research-video"
+  "researchFeatureSet": "native-a11y,native-audio,research-audio"
 }

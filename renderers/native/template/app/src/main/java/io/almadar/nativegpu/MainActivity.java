@@ -11,7 +11,6 @@ import android.view.inputmethod.EditorInfo;
 
 import com.google.androidgamesdk.GameActivity;
 import com.google.androidgamesdk.OrbitalTextInput;
-import com.google.androidgamesdk.OrbitalVideoInput;
 import com.google.androidgamesdk.OrbitalFirstFrame;
 import com.google.androidgamesdk.OrbitalMotion;
 import com.google.androidgamesdk.OrbitalSignIn;
@@ -36,7 +35,6 @@ public final class MainActivity extends GameActivity {
     protected void onCreateSurfaceView() {
         super.onCreateSurfaceView();
         OrbitalTextInput.install(this, mSurfaceView);
-        OrbitalVideoInput.install(this, mSurfaceView);
         registerForContextMenu(mSurfaceView);
         mSurfaceView.setLongClickable(false);
         textMenuGesture = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
@@ -52,21 +50,13 @@ public final class MainActivity extends GameActivity {
     @Override
     protected void onDestroy() {
         OrbitalMotion.clear(this);
-        OrbitalVideoInput.clear();
         super.onDestroy();
-    }
-
-    @Override
-    protected void onPause() {
-        OrbitalVideoInput.pause();
-        super.onPause();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         OrbitalMotion.refresh(this);
-        OrbitalVideoInput.resume();
     }
 
     @Override

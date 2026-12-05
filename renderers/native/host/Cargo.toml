@@ -14,9 +14,6 @@ default = []
 native-a11y = ["orbital-client-dioxus/native-a11y"]
 native-audio = ["orbital-client-dioxus/native-audio"]
 research-audio = ["orbital-client-dioxus/research-audio"]
-research-drag = ["orbital-client-dioxus/research-drag"]
-research-dock = ["orbital-client-dioxus/research-dock"]
-research-video = ["orbital-client-dioxus/research-video"]
 
 [dependencies]
 orbital-client-dioxus = { git = "https://github.com/almadar-io/orbital-shell-rust", branch = "main", features = ["native", "native-http"] }
