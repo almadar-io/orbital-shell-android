@@ -194,7 +194,7 @@ sealed class KernelClientOut {
     data class Entered(val input: Long, val seeds: List<KernelMountSeed>, val left: List<String>) : KernelClientOut()
     @Serializable
     @SerialName("page")
-    data class Page(val input: Long, val path: String, val page: String? = null, val label: String? = null, val params: JsonElement, val notFound: Boolean, val hostSignIn: Boolean, val access: KernelPageAccessVerdict, val ancestors: List<KernelPageAncestor>, val history: KernelHistoryStep) : KernelClientOut()
+    data class Page(val input: Long, val path: String, val page: String? = null, val label: String? = null, val params: JsonElement, val notFound: Boolean, val hostSignIn: Boolean, val access: KernelPageAccessVerdict, val ancestors: List<KernelPageAncestor>, val history: KernelHistoryStep, val left: List<String>) : KernelClientOut()
     @Serializable
     @SerialName("folded")
     data class Folded(val input: Long, val response: KernelEventResponse) : KernelClientOut()
