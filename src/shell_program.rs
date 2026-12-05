@@ -29,9 +29,9 @@ impl ShellProgram for AndroidProgram {
             vec![
                 ShellOption {
                     name: "renderer".into(),
-                    description: "Android renderer pack".into(),
-                    values: Some(vec!["compose".into(), "native-gpu".into()]),
-                    default: Some("compose".into()),
+                    description: "Android renderer: the native GPU app orbital-canvas draws".into(),
+                    values: Some(vec!["native-gpu".into()]),
+                    default: Some("native-gpu".into()),
                 },
                 ShellOption {
                     name: "backendUrl".into(),
@@ -54,21 +54,17 @@ impl ShellProgram for AndroidProgram {
         request: &GenerateRequest,
         output: &Path,
     ) -> Result<GenerateResponse, ShellFailure> {
-        let renderer = match request.options.get("renderer") {
-            None => "compose",
-            Some(serde_json::Value::String(value))
-                if value == "compose" || value == "native-gpu" =>
-            {
-                value
-            }
+        match request.options.get("renderer") {
+            None => {}
+            Some(serde_json::Value::String(value)) if value == "native-gpu" => {}
             _ => {
                 return Err(ShellFailure::new(
                     CODE_BAD_REQUEST,
-                    "renderer must be compose or native-gpu",
+                    "renderer must be native-gpu (the Compose renderer is archived)",
                 ))
             }
-        };
-        if renderer == "native-gpu" {
+        }
+        {
             let schema = resolved(request)?;
             let language =
                 orbital_core_base::language_data::language_bundle_json().map_err(|e| {
@@ -114,40 +110,14 @@ impl ShellProgram for AndroidProgram {
                 .map_err(|e| ShellFailure::new(CODE_GENERATE_FAILED, e.to_string()))?;
             let generated =
                 write_project(&request.module, output, &shell, &backend, &request.write)?;
-            return Ok(GenerateResponse {
+            Ok(GenerateResponse {
                 files: written_files(&generated, orbital_core_base::shell::Shell::generated_dir(&shell)),
                 warnings: generated.warnings,
                 next_steps: vec![
                     format!("cd {}", output.display()),
                     "./gradlew assembleDebug".into(),
                 ],
-            });
+            })
         }
-        crate::require_renderer_pack()
-            .map_err(|e| ShellFailure::new(CODE_GENERATE_FAILED, format!("{}: {e}", e.code())))?;
-        let language = orbital_core_base::language_data::language_bundle_json().map_err(|e| {
-            ShellFailure::new(CODE_GENERATE_FAILED, format!("load installed language bundle: {e}"))
-        })?;
-        let backend = crate::AndroidBackend::new()
-            .with_resolved_schema(resolved(request)?)
-            .with_language(language);
-        let generated = write_project(
-            &request.module,
-            output,
-            &crate::AndroidShell::new(),
-            &backend,
-            &request.write,
-        )?;
-        let mut next_steps = Vec::new();
-        if std::env::var("ANDROID_HOME").is_err() && std::env::var("ANDROID_SDK_ROOT").is_err() {
-            next_steps.push("Neither ANDROID_HOME nor ANDROID_SDK_ROOT is set — local.properties was not written; set one before running ./gradlew".to_string());
-        }
-        next_steps.push(format!("cd {}", output.display()));
-        next_steps.push("./gradlew assembleDebug".to_string());
-        Ok(GenerateResponse {
-            files: written_files(&generated, orbital_core_base::shell::Shell::generated_dir(&crate::AndroidShell::new())),
-            warnings: generated.warnings,
-            next_steps,
-        })
     }
 }

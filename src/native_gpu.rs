@@ -136,15 +136,6 @@ impl Shell for NativeGpuShell {
             return Err(ShellError::NotFound(self.template.display().to_string()));
         }
         crate::shell::copy_dir_recursive(&self.template, output)?;
-        let shared = orbital_core_base::renderer_packs::shell_template(
-            "android-shell",
-            Path::new(env!("CARGO_MANIFEST_DIR")),
-        );
-        std::fs::copy(shared.join("gradlew"), output.join("gradlew"))?;
-        crate::shell::copy_dir_recursive(
-            &shared.join("gradle/wrapper"),
-            &output.join("gradle/wrapper"),
-        )?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

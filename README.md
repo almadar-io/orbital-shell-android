@@ -10,7 +10,7 @@
 
 <p align="center"><sub>Part of <a href="https://github.com/almadar-io/orb"><b>Orb</b></a>: a programming language of composable state machines. <a href="https://orb.almadar.io">orb.almadar.io</a></sub></p>
 
-The Android shell turns a compiled Orbital program into an Android app project whose UI is Rasm, drawn natively on the GPU through `orbital-canvas` (`orb compile --shell android --renderer native-gpu`). The Jetpack Compose renderer pack below (still the default renderer) has limited support and may be retired. It carries the Android project template and the generated Compose renderer pack, and bundles the Almadar kernel and canvas as a native library.
+The Android shell turns a compiled Orbital program into an Android app project whose UI is Rasm, drawn natively on the GPU through `orbital-canvas`; that is its only renderer (the Jetpack Compose renderer pack was archived on 2026-12-05). It copies the native template and links the prebuilt native GPU library, which carries the Almadar kernel and canvas.
 
 ## Where this fits
 
@@ -27,31 +27,27 @@ The Android shell turns a compiled Orbital program into an Android app project w
 
 ## Quick start
 
-Build the kernel library once from the `orbital-rust` workspace (needs `cargo-ndk` and `ANDROID_NDK_HOME`), then generate and build the app:
+Build the native GPU bundle once from the `orbital-rust` workspace, then generate and build the app:
 
 ```bash
-make android-lib        # in orbital-rust: builds liborbital_ffi.so for arm64-v8a into target/jniLibs
-ORBITAL_NATIVE_LIB_DIR=<orbital-rust>/target/jniLibs orb compile <program.orb> --shell android -o <out-dir>
+make android-native-gpu-bundle      # in orbital-rust: target/native-gpu/android/
+ORBITAL_NATIVE_GPU_LIB_DIR=<orbital-rust>/target/native-gpu orb compile <program.orb> --shell android -o <out-dir>
 cd <out-dir> && ./gradlew assembleDebug
 ```
 
-Set `ANDROID_HOME` or `ANDROID_SDK_ROOT` before generating, or `local.properties` is not written. In `orbital-rust`, `make android-run ORB=<program.orb> OUT=<dir>` boots a device, compiles and installs.
+`--backend-url <url>` points the app at a server instead of its embedded kernel.
 
 ## How `orb compile --shell android` uses it
 
-`orb` runs the `orb-shell-android` program. It needs the resolved program and the installed `compose` renderer pack, copies `templates/android-shell` (Gradle wrapper, `app/`), generates the Kotlin sources and writes `local.properties` from the Android SDK location. When `ORBITAL_NATIVE_LIB_DIR` is set, it copies `<dir>/arm64-v8a/liborbital_ffi.so` into the project's `app/src/main/jniLibs/arm64-v8a/` and fails if the file is missing.
-
-The generated app runs the same kernel as every other host, through `orbital-ffi` and its JNI bridge; `make android-lib` builds that library and checks that it exports the bridge symbols.
+`orb` runs the `orb-shell-android` program. It needs the resolved program, copies `renderers/native/template`, writes the program, the language data and `native-host.json`, and links the library from a bundle whose `manifest.json` (contract, shell version, feature set, SHA-256) `orbital-core` checks.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `src/` | The crate: backend, pack, shell, `orb-shell-android` program |
-| `templates/android-shell/` | Gradle project scaffold |
-| `renderers/compose/` | Generated Compose renderer sources and pattern fixtures. Generated: fix the template or generator, not the output |
-| `hosts/`, `runtime/` | Kotlin templates (`APIClient`, `OrbitalViewModel`, `AwaitRenders`, `EffectHandlers`) |
-| `tests/` | Pack layout, renderer coverage, project native setup, kernel-bridge symbol coverage, `device-bench/` |
+| `src/` | The crate: the native GPU project writer and the `orb-shell-android` program |
+| `renderers/native/` | The native contract, the Gradle app template and the host crate the bundle builds |
+| `tests/device-bench/` | The kernel benchmark rows on a device, over the FFI |
 
 ## Development
 
@@ -64,7 +60,6 @@ cargo test
 
 Open gaps are tracked in [Almadar_Gaps.md](Almadar_Gaps.md). Work on `main`; never create a feature branch.
 
-CI also runs `node renderers/compose/scripts/check-pack.mjs` before `cargo test`.
 
 ## Docs
 

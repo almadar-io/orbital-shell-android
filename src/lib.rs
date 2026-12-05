@@ -1,13 +1,5 @@
-//! Native Android shell for the Orbital compiler.
-//!
-//! Emits a Jetpack Compose Gradle project from an `OirModule`.
+//! The Android shell: a native GPU app whose pages orbital-canvas draws (Rasm).
 
-mod backend;
 mod native_gpu;
-mod pack;
 mod shell;
 pub mod shell_program;
-
-pub use backend::{classify_oir_type, AndroidBackend, ANDROID_EXTRA_SNAPSHOTS};
-pub use pack::{require_renderer_pack, RENDERER_INTERFACE};
-pub use shell::AndroidShell;
