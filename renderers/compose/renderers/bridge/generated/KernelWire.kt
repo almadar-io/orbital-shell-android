@@ -145,6 +145,15 @@ sealed class KernelClientIn {
     @SerialName("viewerLocale")
     data class ViewerLocale(val locale: String? = null) : KernelClientIn()
     @Serializable
+    @SerialName("navigate")
+    data class Navigate(val path: String, val params: JsonElement? = null, val crumb: String? = null) : KernelClientIn()
+    @Serializable
+    @SerialName("back")
+    object Back : KernelClientIn()
+    @Serializable
+    @SerialName("location")
+    data class Location(val path: String) : KernelClientIn()
+    @Serializable
     @SerialName("emit")
     data class Emit(val event: String, val payload: JsonElement? = null, val source: KernelBusEventSource? = null) : KernelClientIn()
 }
@@ -171,6 +180,9 @@ sealed class KernelClientOut {
     @Serializable
     @SerialName("entered")
     data class Entered(val input: Long, val seeds: List<KernelMountSeed>, val left: List<String>) : KernelClientOut()
+    @Serializable
+    @SerialName("page")
+    data class Page(val input: Long, val path: String, val page: String? = null, val label: String? = null, val params: JsonElement, val notFound: Boolean, val access: KernelPageAccessVerdict, val ancestors: List<KernelPageAncestor>, val history: KernelHistoryStep) : KernelClientOut()
     @Serializable
     @SerialName("folded")
     data class Folded(val input: Long, val response: KernelEventResponse) : KernelClientOut()
@@ -384,6 +396,14 @@ data class KernelFramesResync(
 )
 
 @Serializable
+enum class KernelHistoryStep {
+    @SerialName("push") push,
+    @SerialName("replace") replace,
+    @SerialName("back") back,
+    @SerialName("keep") keep
+}
+
+@Serializable
 data class KernelHopEffect(
     val type: String,
     val args: List<JsonElement>,
@@ -451,6 +471,28 @@ data class KernelMountedSeed(
     val event: String,
     val mode: KernelDispatchMode,
     val response: KernelEventResponse
+)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("verdict")
+sealed class KernelPageAccessVerdict {
+    @Serializable
+    @SerialName("admitted")
+    data class Admitted(val viewer: String? = null) : KernelPageAccessVerdict()
+    @Serializable
+    @SerialName("denied")
+    data class Denied(val signIn: String? = null, val returnTo: String) : KernelPageAccessVerdict()
+    @Serializable
+    @SerialName("pending")
+    object Pending : KernelPageAccessVerdict()
+}
+
+@Serializable
+data class KernelPageAncestor(
+    val path: String,
+    val page: String,
+    val label: String? = null
 )
 
 @Serializable
