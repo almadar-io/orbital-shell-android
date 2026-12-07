@@ -19,65 +19,14 @@ pub(crate) fn write_local_properties(target_dir: &Path) -> Result<(), ShellError
 }
 
 pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ShellError> {
-    if !dst.exists() {
-        std::fs::create_dir_all(dst)?;
-    }
-
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        let file_name = entry.file_name();
-        let file_name_str = file_name.to_string_lossy();
-
-        if file_name_str == "generated"
-            || file_name_str == "build"
-            || file_name_str == ".gradle"
-            || file_name_str == ".git"
-            || file_name_str == "local.properties"
-        {
-            continue;
-        }
-
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
-            std::fs::copy(&src_path, &dst_path)?;
-        }
-    }
-
-    Ok(())
+    orbital_core_base::shell::copy_dir_skipping(src, dst, &["generated", "build", ".gradle", ".git", "local.properties"])
 }
 
 pub(crate) fn replace_placeholders_in_dir(
     dir: &Path,
     replacements: &std::collections::HashMap<&str, String>,
 ) -> Result<(), ShellError> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            replace_placeholders_in_dir(&path, replacements)?;
-            continue;
-        }
-
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let is_text = matches!(
-            ext,
-            "kt" | "kts" | "java" | "xml" | "properties" | "md" | "txt" | "gradle"
-        );
-        if !is_text {
-            continue;
-        }
-
-        let content = std::fs::read_to_string(&path)?;
-        let mut updated = content;
-        for (placeholder, value) in replacements {
-            updated = updated.replace(placeholder, value);
-        }
-        std::fs::write(&path, updated)?;
-    }
-    Ok(())
+    orbital_core_base::shell::replace_placeholders_in_dir(dir, replacements, &["kt", "kts", "java", "xml", "properties", "md", "txt", "gradle"])
 }
 
 pub(crate) fn to_package_name(s: &str) -> String {
@@ -90,6 +39,24 @@ pub(crate) fn to_package_name(s: &str) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_template_copy_leaves_out_gradle_build_output_and_local_properties() {
+        let src = unique_temp_dir("copy_src");
+        let out = unique_temp_dir("copy_out");
+        std::fs::create_dir_all(src.join(".gradle")).unwrap();
+        std::fs::create_dir_all(src.join("app")).unwrap();
+        std::fs::write(src.join(".gradle/cache"), "x").unwrap();
+        std::fs::write(src.join("local.properties"), "sdk.dir=/x").unwrap();
+        std::fs::write(src.join("app/Main.kt"), "package {{APP_PACKAGE}}").unwrap();
+        copy_dir_recursive(&src, &out).unwrap();
+        assert!(!out.join(".gradle").exists() && !out.join("local.properties").exists());
+        let replacements = std::collections::HashMap::from([("{{APP_PACKAGE}}", "com.demo".to_string())]);
+        replace_placeholders_in_dir(&out, &replacements).unwrap();
+        assert_eq!(std::fs::read_to_string(out.join("app/Main.kt")).unwrap(), "package com.demo");
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&out);
+    }
 
     #[test]
     fn test_to_package_name() {
