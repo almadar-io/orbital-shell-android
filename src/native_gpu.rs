@@ -27,6 +27,13 @@ pub struct NativeGpuShell {
     research: bool,
 }
 
+/// The release gate's check: the staged bundle must pass the same verification the shell runs at generate time.
+pub fn verify_bundle(bundle: &Path) -> Result<(), ShellError> {
+    NativeGpuShell { template: PathBuf::new(), bundle: bundle.to_path_buf(), research: false }
+        .verified_library()
+        .map(|_| ())
+}
+
 impl NativeGpuShell {
     pub fn new() -> Result<Self, ShellError> {
         let research = match std::env::var("ORBITAL_NATIVE_GPU_RESEARCH") {
@@ -46,7 +53,11 @@ impl NativeGpuShell {
                 research,
             });
         }
-        let executable = std::env::current_exe()?;
+        Self::from_executable(&std::env::current_exe()?, research)
+    }
+
+    /// The platform package holds the binary and templates; the library ships once, in the sibling meta package.
+    fn from_executable(executable: &Path, research: bool) -> Result<Self, ShellError> {
         let package = executable.parent().and_then(Path::parent).ok_or_else(|| {
             ShellError::NotFound(format!(
                 "native GPU shell package beside {}",
@@ -54,6 +65,15 @@ impl NativeGpuShell {
             ))
         })?;
         let mut shell = Self::from_package_root(package);
+        shell.bundle = package
+            .parent()
+            .ok_or_else(|| {
+                ShellError::NotFound(format!(
+                    "the orb-shell-android package beside {}",
+                    package.display()
+                ))
+            })?
+            .join("orb-shell-android/native-gpu/android");
         shell.research = research;
         Ok(shell)
     }
@@ -249,6 +269,69 @@ impl Backend for NativeGpuBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_bundle_accepts_the_shape_the_packager_writes_and_refuses_the_old_one() {
+        let contract = native_gpu_contract();
+        let root = std::env::temp_dir().join(format!("orbital-verify-bundle-{}", std::process::id()));
+        let lib_dir = root.join(&contract.abi);
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let mut library = vec![0u8; 64];
+        library[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        library[18..20].copy_from_slice(&183u16.to_le_bytes());
+        std::fs::write(lib_dir.join(&contract.library), &library).unwrap();
+        let sha = orbital_core_base::native_bundle::file_sha256(&lib_dir.join(&contract.library)).unwrap();
+        let written = serde_json::json!({
+            "contractVersion": contract.contract_version,
+            "shellVersion": env!("CARGO_PKG_VERSION"),
+            "featureSet": contract.production_feature_set,
+            "libraries": { contract.abi.clone(): sha.clone() },
+        });
+        std::fs::write(root.join("manifest.json"), written.to_string()).unwrap();
+        assert!(verify_bundle(&root).is_ok());
+        let old = serde_json::json!({
+            "contractVersion": contract.contract_version,
+            "abi": contract.abi,
+            "shellVersion": env!("CARGO_PKG_VERSION"),
+            "featureSet": contract.production_feature_set,
+            "sha256": sha,
+        });
+        std::fs::write(root.join("manifest.json"), old.to_string()).unwrap();
+        assert!(verify_bundle(&root).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_library_is_read_from_the_meta_package_beside_the_platform_package() {
+        let contract = native_gpu_contract();
+        let root = std::env::temp_dir().join(format!("orbital-native-gpu-meta-{}", std::process::id()));
+        let scope = root.join("node_modules/@almadar");
+        let executable = scope.join("orb-shell-android-darwin-arm64/bin/orb-shell-android");
+        let lib_dir = scope.join("orb-shell-android/native-gpu/android").join(&contract.abi);
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let mut library = vec![0u8; 64];
+        library[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        library[18..20].copy_from_slice(&183u16.to_le_bytes());
+        std::fs::write(lib_dir.join(&contract.library), &library).unwrap();
+        let manifest = serde_json::json!({
+            "contractVersion": contract.contract_version,
+            "shellVersion": env!("CARGO_PKG_VERSION"),
+            "featureSet": contract.production_feature_set,
+            "libraries": serde_json::Map::from_iter([(
+                contract.abi.clone(),
+                serde_json::json!(orbital_core_base::native_bundle::file_sha256(&lib_dir.join(&contract.library)).unwrap()),
+            )]),
+        });
+        std::fs::write(scope.join("orb-shell-android/native-gpu/android/manifest.json"), manifest.to_string()).unwrap();
+        let shell = NativeGpuShell::from_executable(&executable, false).unwrap();
+        assert_eq!(shell.bundle, scope.join("orb-shell-android/native-gpu/android"));
+        assert_eq!(shell.template, scope.join("orb-shell-android-darwin-arm64/templates/android-native-gpu"));
+        assert_eq!(shell.verified_library().unwrap(), lib_dir.join(&contract.library));
+        std::fs::remove_dir_all(scope.join("orb-shell-android")).unwrap();
+        assert!(shell.verified_library().is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn native_gpu_template_bundles_the_shared_library_and_names_the_app() {
