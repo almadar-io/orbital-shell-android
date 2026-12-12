@@ -66,6 +66,7 @@ impl ShellProgram for AndroidProgram {
         }
         {
             let schema = resolved(request)?;
+            let themes = orbital_core_base::theme::ThemeSheet::from_options(&request.options).map_err(|e| ShellFailure::new(CODE_BAD_REQUEST, e))?;
             let language =
                 orbital_core_base::language_data::language_bundle_json().map_err(|e| {
                     ShellFailure::new(
@@ -96,7 +97,7 @@ impl ShellProgram for AndroidProgram {
                 _ => return Err(ShellFailure::new(CODE_BAD_REQUEST, "firebaseConfig must be a file path")),
             };
             let backend =
-                crate::native_gpu::NativeGpuBackend::new(&schema, language, backend_url, &request.lazy).map_err(|e| {
+                crate::native_gpu::NativeGpuBackend::new(&schema, language, backend_url, &request.lazy, themes).map_err(|e| {
                     ShellFailure::new(
                         CODE_GENERATE_FAILED,
                         format!("serialize resolved program: {e}"),

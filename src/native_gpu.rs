@@ -195,6 +195,8 @@ pub struct NativeGpuBackend {
     lazy: Vec<(String, String)>,
     /// The remote files the app carries (`bundle-files.json`), which `orb` downloads beside it.
     bundled: String,
+    /// The compiled themes sheet and the font files it names, which the native host paints instead of building them.
+    themes: orbital_core_base::theme::ThemeSheet,
     /// The app's Firebase config (`google-services.json`), which turns the template's sign-in on.
     firebase_config: Option<String>,
 }
@@ -205,6 +207,7 @@ impl NativeGpuBackend {
         language: String,
         backend_url: Option<&str>,
         lazy: &[orbital_core_base::shell_protocol::LazyProgram],
+        themes: orbital_core_base::theme::ThemeSheet,
     ) -> Result<Self, serde_json::Error> {
         let canonical = |schema: &OrbitalSchema| -> Result<String, serde_json::Error> {
             serde_json::to_string(&orbital_core_eval::util::canonical_json(&serde_json::to_value(schema)?))
@@ -218,13 +221,14 @@ impl NativeGpuBackend {
             Some(url) => serde_json::json!({ "mode": "server", "backendUrl": url }),
             None => serde_json::json!({ "mode": "embedded" }),
         };
-        let bundled = orbital_core_base::native_bundle::BundledFiles::theme_fonts(schema);
+        let bundled = orbital_core_base::native_bundle::BundledFiles::from_theme_files(&themes.files);
         Ok(Self {
             program,
             language,
             host: serde_json::to_string(&host)?,
             lazy,
             bundled: serde_json::to_string(&bundled)?,
+            themes,
             firebase_config: None,
         })
     }
@@ -251,6 +255,8 @@ impl Backend for NativeGpuBackend {
                 self.bundled.clone(),
             ),
         ];
+        files.push(GeneratedFile::new(format!("app/src/main/assets/{}", orbital_core_base::theme::THEME_SHEET_CSS_FILE), self.themes.css.clone()));
+        files.push(GeneratedFile::new(format!("app/src/main/assets/{}", orbital_core_base::theme::THEME_SHEET_FILES_FILE), self.themes.files_json()));
         files.extend(
             self.lazy
                 .iter()
@@ -269,6 +275,16 @@ impl Backend for NativeGpuBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sheet(files: &[&str]) -> orbital_core_base::theme::ThemeSheet {
+        orbital_core_base::theme::ThemeSheet {
+            css: "/* themes */".to_string(),
+            files: files.iter().map(|f| f.to_string()).collect(),
+            blocks: Vec::new(),
+            themes: Vec::new(),
+            definitions: Vec::new(),
+        }
+    }
 
     #[test]
     fn verify_bundle_accepts_the_shape_the_packager_writes_and_refuses_the_old_one() {
@@ -416,6 +432,7 @@ mod tests {
             host: r#"{"mode":"embedded"}"#.into(),
             lazy: Vec::new(),
             bundled: r#"{"files":[]}"#.into(),
+            themes: sheet(&[]),
             firebase_config: None,
         };
         let assets = backend.generate(&OirModule::new("test", "1.0.0")).files;
@@ -447,7 +464,7 @@ mod tests {
         .unwrap();
         let lazy = vec![orbital_core_base::shell_protocol::LazyProgram { orb_ref: "lazy/BlogEN.orb".into(), program: blog }];
         let paths = |lazy: &[orbital_core_base::shell_protocol::LazyProgram]| -> Vec<String> {
-            NativeGpuBackend::new(&home, "{}".into(), None, lazy)
+            NativeGpuBackend::new(&home, "{}".into(), None, lazy, sheet(&[]))
                 .unwrap()
                 .generate(&OirModule::new("test", "1.0.0"))
                 .files
@@ -469,14 +486,14 @@ mod tests {
         )
         .unwrap();
         let config = r#"{"project_info":{"project_id":"p"},"client":[]}"#;
-        let files = NativeGpuBackend::new(&home, "{}".into(), None, &[])
+        let files = NativeGpuBackend::new(&home, "{}".into(), None, &[], sheet(&[]))
             .unwrap()
             .with_firebase_config(config.to_string())
             .generate(&OirModule::new("test", "1.0.0"))
             .files;
         let written = files.iter().find(|file| file.path == "app/google-services.json").map(|file| file.content.clone());
         assert_eq!(written.as_deref(), Some(config));
-        let plain = NativeGpuBackend::new(&home, "{}".into(), None, &[]).unwrap().generate(&OirModule::new("test", "1.0.0")).files;
+        let plain = NativeGpuBackend::new(&home, "{}".into(), None, &[], sheet(&[])).unwrap().generate(&OirModule::new("test", "1.0.0")).files;
         assert!(plain.iter().all(|file| file.path != "app/google-services.json"), "control: no config, no file");
     }
 
@@ -490,13 +507,17 @@ mod tests {
             ))
             .unwrap()
         };
-        let listed = |schema: &OrbitalSchema| -> orbital_core_base::native_bundle::BundledFiles {
-            let files = NativeGpuBackend::new(schema, "{}".into(), None, &[]).unwrap().generate(&OirModule::new("test", "1.0.0")).files;
+        let listed = |schema: &OrbitalSchema, fonts: &[&str]| -> orbital_core_base::native_bundle::BundledFiles {
+            let files = NativeGpuBackend::new(schema, "{}".into(), None, &[], sheet(fonts)).unwrap().generate(&OirModule::new("test", "1.0.0")).files;
             let file = files.iter().find(|file| file.path == "app/src/main/assets/bundle-files.json").expect("bundle-files.json");
             orbital_core_base::json_value::from_json_str(&file.content).unwrap()
         };
-        let themed = listed(&program(r#"{"bodyFile":"https://fonts.test/Body.ttf"}"#));
+        let themed = listed(&program(r#"{"bodyFile":"https://fonts.test/Body.ttf"}"#), &["https://fonts.test/Body.ttf"]);
         assert_eq!(themed.files.iter().map(|f| (f.url.as_str(), f.path.as_str())).collect::<Vec<_>>(), [("https://fonts.test/Body.ttf", "fonts/0")]);
-        assert!(listed(&program("{}")).files.is_empty(), "control: no font file, nothing to carry");
+        assert!(listed(&program("{}"), &[]).files.is_empty(), "control: no font file, nothing to carry");
+        let files = NativeGpuBackend::new(&program("{}"), "{}".into(), None, &[], sheet(&[])).unwrap().generate(&OirModule::new("test", "1.0.0")).files;
+        let written = |name: &str| files.iter().find(|file| file.path == name).map(|file| file.content.as_str());
+        assert_eq!(written("app/src/main/assets/themes.css"), Some("/* themes */"), "the compiled sheet ships with the app");
+        assert_eq!(written("app/src/main/assets/themes.files.json"), Some("[]"));
     }
 }

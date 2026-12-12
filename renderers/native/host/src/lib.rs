@@ -84,6 +84,7 @@ pub fn android_main(app: android_activity::AndroidApp) {
     orbital_core::language_data::install_language_bundle(&language)
         .expect("install language bundle");
     let schema = read_asset(&app, "program.orb");
+    let themes_css = read_asset(&app, orbital_core::runtime::theme::THEME_SHEET_CSS_FILE);
     let host: NativeHost = serde_json::from_str(&read_asset(&app, "native-host.json"))
         .expect("native-host.json contract");
     let carried = |path: &str| -> Result<Vec<u8>, String> {
@@ -98,7 +99,7 @@ pub fn android_main(app: android_activity::AndroidApp) {
     let lazy: std::sync::Arc<dyn orbital_core::runtime::LazySource> = std::sync::Arc::new(AssetLazySource(app.clone()));
     orbital_client_dioxus::native::set_android_app(app);
     let schema = orbital_core::schema::parse_schema(&schema).expect("bundled program.orb");
-    let css = orbital_client_dioxus::styles::program_stylesheets(&schema);
+    let css = orbital_client_dioxus::styles::compiled_stylesheets(themes_css);
     match host {
         NativeHost::Embedded => orbital_client_dioxus::native::start(schema, Some(lazy), css, "Native App"),
         NativeHost::Server { backend_url } => {
