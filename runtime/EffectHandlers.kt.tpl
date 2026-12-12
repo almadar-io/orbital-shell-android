@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
@@ -34,6 +35,7 @@ class EffectHandlers(
     private val navigationEvents: MutableSharedFlow<String>,
     private val notifications: MutableSharedFlow<String>,
     private val onHostAsk: (op: String, args: List<JsonElement>, completion: JsonElement?) -> Unit,
+    private val onOpenExternal: (url: String) -> Unit,
     private val onEmit: (trait: String, event: String, payload: JsonElement?) -> Unit
 ) {
     /**
@@ -85,8 +87,14 @@ class EffectHandlers(
             }
             "navigate" -> {
                 val path = arr[1].jsonPrimitive.content
-                navigationEvents.emit(path)
-                navController?.navigate(path)
+                // an `external` navigate leaves the app (the kernel admits only http, https and mailto here)
+                val external = (arr.getOrNull(3) as? JsonObject)?.get("external")?.jsonPrimitive?.booleanOrNull == true
+                if (external) {
+                    onOpenExternal(path)
+                } else {
+                    navigationEvents.emit(path)
+                    navController?.navigate(path)
+                }
             }
             "navigate-back" -> {
                 navController?.popBackStack()

@@ -2256,6 +2256,19 @@ mod tests {
     }
 
     #[test]
+    fn an_external_navigate_opens_outside_the_app_and_an_app_navigate_routes() {
+        let handlers = include_str!("../runtime/EffectHandlers.kt.tpl");
+        let vm = include_str!("../hosts/OrbitalViewModel.kt.tpl");
+        assert!(handlers.contains("?.get(\"external\")?.jsonPrimitive?.booleanOrNull == true"));
+        assert!(handlers.contains("onOpenExternal(path)"));
+        assert!(
+            handlers.contains("navController?.navigate(path)"),
+            "control: an app navigate still routes"
+        );
+        assert!(vm.contains("android.content.Intent.ACTION_VIEW"));
+    }
+
+    #[test]
     fn module_without_embedding_has_an_empty_embedded_set_so_peers_stack() {
         let mut module = OirModule::new("TestApp", "1.0.0");
         module.traits.push(trait_rendering_main("PeerA", &[]));
@@ -4542,7 +4555,7 @@ mod tests {
         let vm = generate_view_model_file(&OirModule::new("TestApp", "1.0.0")).content;
         assert!(!vm.contains("SIGN_OUT_EVENT"));
         assert!(
-            vm.contains("EMBEDDED_TRAITS, _navigationEvents, _notifications, this::answerHostAsk)")
+            vm.contains("EMBEDDED_TRAITS, _navigationEvents, _notifications, this::answerHostAsk, this::openExternal)")
         );
         let answer = vm
             .find(

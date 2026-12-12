@@ -323,8 +323,19 @@ class OrbitalViewModel(application: Application) : AndroidViewModel(application)
     /** The client kernel's server-leg collector is shared per handle, so every call that can drive a cascade runs one at a time, in arrival order. */
     private val kernelCalls = Mutex()
 
-    private val effectHandlers = EffectHandlers(_uiSlots, _traitContent, _mainOrder, _lastMainWriter, EMBEDDED_TRAITS, _navigationEvents, _notifications, this::answerHostAsk) {{
+    private val effectHandlers = EffectHandlers(_uiSlots, _traitContent, _mainOrder, _lastMainWriter, EMBEDDED_TRAITS, _navigationEvents, _notifications, this::answerHostAsk, this::openExternal) {{
         trait, event, payload -> sendEvent(trait, event, payload)
+    }}
+
+    /** Opens an `external` navigate's address in the system browser or mail app; the app page stays. */
+    fun openExternal(url: String) {{
+        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {{
+            getApplication<Application>().startActivity(intent)
+        }} catch (e: android.content.ActivityNotFoundException) {{
+            android.util.Log.e("Orbital", "external navigate: nothing opens $url", e)
+        }}
     }}
 
     init {{
