@@ -210,7 +210,7 @@ impl NativeGpuBackend {
         themes: orbital_core_base::theme::ThemeSheet,
     ) -> Result<Self, serde_json::Error> {
         let canonical = |schema: &OrbitalSchema| -> Result<String, serde_json::Error> {
-            serde_json::to_string(&orbital_core_eval::util::canonical_json(&serde_json::to_value(schema)?))
+            orbital_core_base::json_value::program_document(schema).map_err(<serde_json::Error as serde::ser::Error>::custom)
         };
         let program = canonical(schema)?;
         let lazy = lazy
@@ -445,7 +445,9 @@ mod tests {
                 "app/src/main/assets/program.orb",
                 "app/src/main/assets/language.json",
                 "app/src/main/assets/native-host.json",
-                "app/src/main/assets/bundle-files.json"
+                "app/src/main/assets/bundle-files.json",
+                "app/src/main/assets/themes.css",
+                "app/src/main/assets/themes.files.json"
             ]
         );
         assert_eq!(assets[2].content, r#"{"mode":"embedded"}"#);
@@ -474,7 +476,7 @@ mod tests {
         };
         let with_lazy = paths(&lazy);
         assert!(with_lazy.contains(&"app/src/main/assets/lazy/BlogEN.orb".to_string()), "{with_lazy:?}");
-        assert_eq!(paths(&[]).len(), 4, "control: a program with no lazy pages ships its four assets");
+        assert_eq!(paths(&[]).len(), 6, "control: a program with no lazy pages ships its four assets and its theme sheet");
     }
 
     /// The app's Firebase config rides into the project as `app/google-services.json`, which turns the template's
