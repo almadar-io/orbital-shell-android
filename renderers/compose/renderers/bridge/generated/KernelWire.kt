@@ -67,6 +67,7 @@ data class KernelBusEventSource(
     val originClientId: String? = null,
     val pendingKey: String? = null,
     val persistSuccess: Boolean? = null,
+    val persistBefore: Boolean? = null,
     val instanceKey: String? = null
 )
 
