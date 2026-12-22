@@ -6,11 +6,15 @@ use std::path::Path;
 /// Write `local.properties` with `sdk.dir` from `ANDROID_HOME`, falling back
 /// to `ANDROID_SDK_ROOT`; skipped silently when neither is set.
 pub(crate) fn write_local_properties(target_dir: &Path) -> Result<(), ShellError> {
-    let sdk_dir = match std::env::var("ANDROID_HOME").or_else(|_| std::env::var("ANDROID_SDK_ROOT"))
-    {
-        Ok(dir) => dir,
-        Err(_) => return Ok(()),
+    let Some((name, dir)) = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+        .into_iter()
+        .find_map(|name| std::env::var_os(name).map(|dir| (name, dir)))
+    else {
+        return Ok(());
     };
+    let sdk_dir = dir
+        .into_string()
+        .map_err(|_| ShellError::Template(format!("{name} is not valid UTF-8")))?;
     std::fs::write(
         target_dir.join("local.properties"),
         format!("sdk.dir={}\n", sdk_dir),
@@ -104,6 +108,28 @@ mod tests {
         result.expect("write_local_properties should succeed when ANDROID_HOME is set");
         let contents = std::fs::read_to_string(target.join("local.properties")).unwrap();
         assert_eq!(contents, "sdk.dir=/fake/sdk/path\n");
+        std::fs::remove_dir_all(&target).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_sdk_path_that_is_not_utf8_is_an_error_not_an_unset_variable() {
+        use std::os::unix::ffi::OsStrExt;
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_home = std::env::var_os("ANDROID_HOME");
+        std::env::set_var("ANDROID_HOME", std::ffi::OsStr::from_bytes(b"/sdk/\xff"));
+
+        let target = unique_temp_dir("local_properties_bad_utf8");
+        std::fs::create_dir_all(&target).unwrap();
+        let result = write_local_properties(&target);
+
+        match prev_home {
+            Some(v) => std::env::set_var("ANDROID_HOME", v),
+            None => std::env::remove_var("ANDROID_HOME"),
+        }
+
+        assert!(result.unwrap_err().to_string().contains("ANDROID_HOME"));
+        assert!(!target.join("local.properties").exists());
         std::fs::remove_dir_all(&target).ok();
     }
 
