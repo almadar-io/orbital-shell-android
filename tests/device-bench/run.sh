@@ -20,7 +20,7 @@ package generated.patterns.core
 
 object OrbitalKernelBridge {
     init { System.loadLibrary("orbital_ffi") }
-    external fun nativeInit(resolvedSchemaJson: String, clientId: String): Long
+    external fun nativeInit(resolvedSchemaJson: String, clientId: String, halves: String): Long
     external fun nativeDestroy(handle: Long)
     external fun nativePost(handle: Long, messageJson: String): Long
     external fun nativeRun(handle: Long, nowMs: Long)

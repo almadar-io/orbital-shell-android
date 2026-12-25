@@ -25,7 +25,7 @@ fun stats(samples: List<Double>): JSONObject = JSONObject()
     .put("maxMs", samples.maxOrNull() ?: 0.0)
 
 fun open(spec: JSONObject): Long {
-    val handle = Bridge.nativeInit(spec.get("schema").toString(), "bench")
+    val handle = Bridge.nativeInit(spec.get("schema").toString(), "bench", "whole")
     check(handle != 0L) { "nativeInit returned 0" }
     exchange(handle, JSONObject().put("kind", "registered").put("answer", JSONObject().put("kind", "answered").put("status", 404).put("body", "")), 0L)
     return handle
