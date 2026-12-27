@@ -66,7 +66,7 @@ fun runFrames(id: String, spec: JSONObject, sustained: Boolean): JSONObject {
         val step = spec.getDouble("frameStepMs")
         val boot = spec.getJSONArray("bootTraits")
         for (i in 0 until boot.length()) exchange(handle, JSONObject().put("kind", "dispatch").put("trait", boot.getString(i)).put("event", "INIT"), 0L)
-        exchange(handle, JSONObject().put("kind", "wake"), 0L)
+        exchange(handle, JSONObject().put("kind", "wake").put("picture", true), 0L)
         val frames = if (sustained) Int.MAX_VALUE else spec.getInt("frames")
         val kernelMs = ArrayList<Double>()
         val firstMinute = ArrayList<Double>()
@@ -76,7 +76,7 @@ fun runFrames(id: String, spec: JSONObject, sustained: Boolean): JSONObject {
         var i = 1
         while (i <= frames) {
             val start = nowMs()
-            exchange(handle, JSONObject().put("kind", "wake"), (i * step).toLong())
+            exchange(handle, JSONObject().put("kind", "wake").put("picture", true), (i * step).toLong())
             val spent = nowMs() - start
             kernelMs.add(spent)
             if (spent > FRAME_BUDGET_MS) dropped += 1
