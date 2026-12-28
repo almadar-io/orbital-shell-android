@@ -13,6 +13,7 @@ import com.google.androidgamesdk.GameActivity;
 import com.google.androidgamesdk.OrbitalTextInput;
 import com.google.androidgamesdk.OrbitalFirstFrame;
 import com.google.androidgamesdk.OrbitalMotion;
+import com.google.androidgamesdk.OrbitalScreen;
 import com.google.androidgamesdk.OrbitalSignIn;
 import com.google.androidgamesdk.gametextinput.InputConnection;
 
@@ -52,6 +53,7 @@ public final class MainActivity extends GameActivity {
     protected void onCreateSurfaceView() {
         super.onCreateSurfaceView();
         OrbitalTextInput.install(this, mSurfaceView);
+        OrbitalScreen.install(this, mSurfaceView);
         registerForContextMenu(mSurfaceView);
         mSurfaceView.setLongClickable(false);
         textMenuGesture = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
@@ -77,7 +79,14 @@ public final class MainActivity extends GameActivity {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused) OrbitalScreen.showBars();
+    }
+
+    @Override
     public boolean onTouchEvent(MotionEvent event) {
+        OrbitalScreen.intoPage(event);
         // GameActivity's native filter (android-activity 0.6.0) takes only an exact touchscreen source; a stylus or
         // mouse press is a pointer too, as on the web.
         if (event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
