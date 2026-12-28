@@ -17,6 +17,7 @@ research-audio = ["orbital-client-dioxus/research-audio"]
 
 [dependencies]
 orbital-client-dioxus = { git = "https://github.com/almadar-io/orbital-shell-rust", branch = "main", features = ["native", "native-http"] }
+orbital-shell-rust = { git = "https://github.com/almadar-io/orbital-shell-rust", branch = "main" }
 orbital-core = { git = "https://github.com/almadar-io/orbital-core", branch = "main" }
 android-activity = { version = "0.6.0", features = ["game-activity"] }
 serde = { version = "1.0", features = ["derive"] }

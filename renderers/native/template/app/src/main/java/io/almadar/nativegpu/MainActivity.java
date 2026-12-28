@@ -25,10 +25,27 @@ public final class MainActivity extends GameActivity {
 
     @Override
     protected void onCreate(android.os.Bundle savedInstanceState) {
+        environmentFromLaunch();
         super.onCreate(savedInstanceState);
         OrbitalFirstFrame.install(this);
         OrbitalMotion.install(this);
         OrbitalSignIn.install(this);
+    }
+
+    /** The string extras a debuggable build is launched with are its environment, as a terminal gives a desktop program. */
+    private void environmentFromLaunch() {
+        boolean debuggable = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        android.os.Bundle extras = getIntent().getExtras();
+        if (!debuggable || extras == null) return;
+        for (String name : extras.keySet()) {
+            String value = extras.getString(name);
+            if (value == null || !name.startsWith("ORBITAL_")) continue;
+            try {
+                android.system.Os.setenv(name, value, true);
+            } catch (android.system.ErrnoException e) {
+                Log.e("almadar", name + " not set", e);
+            }
+        }
     }
 
     @Override

@@ -101,7 +101,14 @@ pub fn android_main(app: android_activity::AndroidApp) {
     let schema = orbital_core::schema::parse_schema(&schema).expect("bundled program.orb");
     let css = orbital_client_dioxus::styles::compiled_stylesheets(themes_css);
     match host {
-        NativeHost::Embedded => orbital_client_dioxus::native::start(schema, Some(lazy), css, "Native App"),
+        NativeHost::Embedded => {
+            let env = std::env::vars().collect();
+            orbital_shell_rust::host::in_process::both_halves(schema, std::path::Path::new("program.orb"), Some(lazy.clone()), &env)
+                .and_then(|(mut client, host)| {
+                    let traced = orbital_shell_rust::host::window_trace::asked_trace(&mut client, &env)?;
+                    orbital_client_dioxus::native::start_on(client, host, traced, Some(lazy), css, "Native App")
+                })
+        }
         NativeHost::Server { backend_url } => {
             orbital_client_dioxus::native::start_server(schema, &backend_url, Some(lazy), css, "Native App")
         }
