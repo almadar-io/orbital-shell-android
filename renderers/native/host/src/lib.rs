@@ -97,6 +97,10 @@ pub fn android_main(app: android_activity::AndroidApp) {
     orbital_client_dioxus::native::register_bundled_files(&read_asset(&app, orbital_core::native_bundle::BUNDLED_FILES), carried)
         .expect("bundled files");
     let lazy: std::sync::Arc<dyn orbital_core::runtime::LazySource> = std::sync::Arc::new(AssetLazySource(app.clone()));
+    match app.internal_data_path() {
+        Some(folder) => orbital_client_dioxus::native::keep_state_under(folder.join("almadar")),
+        None => tracing::error!(target: "almadar::android", "the app has no data folder: nothing it keeps outlives it"),
+    }
     orbital_client_dioxus::native::set_android_app(app);
     let schema = orbital_core::schema::parse_schema(&schema).expect("bundled program.orb");
     let css = orbital_client_dioxus::styles::compiled_stylesheets(themes_css);
